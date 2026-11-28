@@ -17,3 +17,17 @@ build/
 .env.*
 .pytest_cache/
 .coverage
+
+# Local Hearthstone logs, tracker state and database exports.
+*.log
+log.config
+Logs/
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite3-shm
+*.sqlite3-wal
+native_overlay_state.json
+meta-stats.json
+ui_settings.json

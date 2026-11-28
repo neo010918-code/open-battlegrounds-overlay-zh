@@ -13,13 +13,15 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleDevelopmentRegion</key><string>en</string>
-  <key>CFBundleDisplayName</key><string>Open Battlegrounds Overlay</string>
+  <key>CFBundleDevelopmentRegion</key><string>zh-Hans</string>
+  <key>CFBundleDisplayName</key><string>Open Battlegrounds Overlay 中文版</string>
   <key>CFBundleExecutable</key><string>OpenBattlegroundsOverlay</string>
   <key>CFBundleIdentifier</key><string>local.openbattlegrounds.overlay</string>
   <key>CFBundleIconFile</key><string>OpenBattlegroundsOverlay.icns</string>
   <key>CFBundleName</key><string>Open Battlegrounds Overlay</string>
   <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>0.2.0</string>
+  <key>CFBundleVersion</key><string>2</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>LSUIElement</key><false/>
 </dict>
@@ -33,18 +35,23 @@ mkdir -p "$MODULE_CACHE"
 rm -rf "$RESOURCES/tracker" "$RESOURCES/tracker_seed" "$RESOURCES/python-runtime"
 mkdir -p "$RESOURCES/tracker" "$RESOURCES/tracker_seed/data"
 cp "$ROOT/assets/OpenBattlegroundsOverlay.icns" "$RESOURCES/OpenBattlegroundsOverlay.icns"
-for source in advisor.py cards_db.py combat.py config.py demo.py history.py insights.py main.py native_feed.py parser.py; do
+cp "$ROOT/LICENSE" "$RESOURCES/LICENSE"
+for source in advisor.py cards_db.py combat.py config.py demo.py history.py insights.py main.py meta_strategy.py native_feed.py native_zh.py parser.py recruit_advisor.py; do
   cp "$ROOT/$source" "$RESOURCES/tracker/$source"
 done
-if [[ -f "$ROOT/data/cards.json" ]]; then
-  cp "$ROOT/data/cards.json" "$RESOURCES/tracker_seed/data/cards.json"
-else
-  print -u2 "Missing data/cards.json; the installed app will need to fetch card metadata on first launch."
-fi
+for cards in cards.json cards.zhCN.json; do
+  if [[ -f "$ROOT/data/$cards" ]]; then
+    cp "$ROOT/data/$cards" "$RESOURCES/tracker_seed/data/$cards"
+  fi
+done
 PYTHON_RUNTIME="${OPEN_BATTLEGROUNDS_PYTHON_RUNTIME:-$(python3 -c 'import sys; print(sys.prefix)')}"
-if [[ ! -x "$PYTHON_RUNTIME/bin/python3" ]]; then
-  print -u2 "A Python runtime was not found at $PYTHON_RUNTIME. Set OPEN_BATTLEGROUNDS_PYTHON_RUNTIME to a Python installation root."
-  exit 1
+if [[ "$PYTHON_RUNTIME" == system ]]; then
+  /usr/bin/python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))'
+else
+  if [[ ! -x "$PYTHON_RUNTIME/bin/python3" ]]; then
+    print -u2 "A Python runtime was not found at $PYTHON_RUNTIME."
+    exit 1
+  fi
+  /usr/bin/ditto "$PYTHON_RUNTIME" "$RESOURCES/python-runtime"
 fi
-/usr/bin/ditto "$PYTHON_RUNTIME" "$RESOURCES/python-runtime"
 printf 'Built %s\n' "$APP"

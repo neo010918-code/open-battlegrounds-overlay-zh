@@ -7,7 +7,8 @@ import time
 import unittest
 from pathlib import Path
 
-from cards_db import CardsDatabase
+from cards_db import Card, CardsDatabase
+from combat import coverage
 from demo import TRAINING_CARDS
 from native_feed import NativeStatePublisher
 from parser import BattlegroundsState, MinionStats
@@ -21,9 +22,9 @@ class NativeFeedTests(unittest.TestCase):
     def test_native_host_uses_original_game_style_combat_surface(self):
         source = (Path(__file__).resolve().parents[1] / "native_macos" / "OpenBattlegroundsOverlay.m").read_text(encoding="utf-8")
         self.assertIn("@interface CombatOddsView", source)
-        self.assertIn("COMBAT ODDS · CURRENT FIGHT", source)
-        self.assertIn("MODEL FIDELITY · INCOMPLETE BASELINE", source)
-        self.assertIn("OPEN BATTLEGROUNDS", source)
+        self.assertIn("战斗胜率估算", source)
+        self.assertIn("模拟覆盖 · 部分机制", source)
+        self.assertIn("酒馆战棋助手", source)
 
     def test_private_atomic_feed_contains_recruit_and_combat_data(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -57,5 +58,32 @@ class NativeFeedTests(unittest.TestCase):
                 self.assertIn(payload["odds"]["stage"], {"quick", "refined"})
                 self.assertTrue(payload["turn_plan"])
                 self.assertIn("coverage", payload)
+            finally:
+                publisher.close()
+
+    def test_chinese_recruit_feed_uses_chinese_names_but_original_rule_text(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rules = CardsDatabase(root)
+            chinese = CardsDatabase(root, "zhCN")
+            rules.add([Card("BG_TEST", "Test guard", 1, 2, 3, "Neutral", "<b>Taunt</b>", ("TAUNT",))])
+            chinese.add([Card("BG_TEST", "测试卫士", 1, 2, 3, "Neutral", "<b>嘲讽</b>", ("TAUNT",))])
+            cards = rules.with_display_names(chinese)
+            own = MinionStats("own", "BG_TEST", "", 2, 3, 3, ("TAUNT",))
+            self.assertEqual(cards.get("BG_TEST").text, "<b>Taunt</b>")
+            self.assertEqual(coverage([own], cards), coverage([own], rules))
+            state_file = root / "state.json"
+            publisher = NativeStatePublisher(state_file, root, locale="zhCN")
+            try:
+                publisher.publish_cards(cards, "Cards loaded")
+                publisher.publish(BattlegroundsState(active=True, local_player="1", round=3, gold=7,
+                                                     action_costs={"Buy": 3, "Upgrade": 5},
+                                                     board_stats=[own], shop_stats=[own]))
+                payload = json.loads(state_file.read_text(encoding="utf-8"))
+                self.assertEqual(payload["board"][0]["name"], "测试卫士")
+                self.assertEqual(payload["board"][0]["keywords"], ["嘲讽"])
+                self.assertIn("商店优先考虑 测试卫士", payload["recruit_plan"][0])
+                self.assertIn("买牌需 3 金币，金币足够，操作后剩 4 金币", payload["recruit_plan"])
+                self.assertEqual(payload["odds"]["title"], "等待对手场面")
             finally:
                 publisher.close()

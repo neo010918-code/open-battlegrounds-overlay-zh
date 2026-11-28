@@ -9,11 +9,12 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import plistlib
 import signal
 import sqlite3
 import sys
 import threading
-from dataclasses import asdict
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -22,17 +23,24 @@ from cards_db import CardsDatabase
 from combat import CombatReport, CombatWorker, model_key
 from config import HearthstonePaths, discover_installation, ensure_client_logging, ensure_power_logging
 from history import HistoryStore
-from insights import combat_reasons, coverage_inspector, turn_plan
+from insights import PositioningWorker, combat_reasons, coverage_inspector, turn_plan
+from meta_strategy import MetaCatalog
+from native_zh import battle_line, log_status, translator
 from parser import BattlegroundsParser, BattlegroundsState, MinionStats, PowerLogTailer
+from recruit_advisor import recruit_advice
 
 
 class NativeStatePublisher:
     """Atomic local state snapshots consumed by the companion AppKit panel."""
     def __init__(self, path: Path, data_dir: Path, locale: str = "enUS", demo: bool = False,
-                 on_prediction=None) -> None:
+                 on_prediction=None, client_build: str = "") -> None:
         self.path, self.data_dir, self.locale, self.demo = Path(path), Path(data_dir), locale, demo
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.cards = CardsDatabase(self.data_dir, self.locale)
+        self.tr = translator(locale)
+        self.client_build = client_build
+        self._meta_day = None
+        self._meta = MetaCatalog()
+        self.cards = CardsDatabase(self.data_dir, "enUS" if locale == "zhCN" else locale)
         self.state = BattlegroundsState(stream_status="Starting native overlay feed…")
         self.card_status = "Loading local card reference…"
         self.report: CombatReport | None = None
@@ -41,13 +49,19 @@ class NativeStatePublisher:
         self.on_prediction = on_prediction
         self._lock = threading.RLock()
         self._worker = CombatWorker(self._receive_report)
+        self._positioning = PositioningWorker(self._receive_positioning, require_full_coverage=True) if locale == "zhCN" else None
+        self._position_key = None
+        self._position_generation = None
+        self.positioning = None
         self._write_locked()
 
-    @staticmethod
-    def _minion(minion: MinionStats, cards: CardsDatabase) -> dict:
-        card = cards.get(minion.card_id)
-        return {"id": minion.card_id, "name": card.name if card else minion.name or minion.card_id or "Unknown minion",
-                "attack": minion.attack, "health": minion.health, "keywords": list(minion.keywords)}
+    def _minion(self, minion: MinionStats) -> dict:
+        card = self.cards.get(minion.card_id)
+        keywords = list(minion.keywords)
+        if self.locale == "zhCN":
+            keywords = [self.tr(value.replace("_", " ").title()) for value in keywords]
+        return {"id": minion.card_id, "name": card.name if card else minion.name or minion.card_id or self.tr("Unknown minion"),
+                "attack": minion.attack, "health": minion.health, "keywords": keywords}
 
     def _opponent(self):
         state = self.state
@@ -56,56 +70,93 @@ class NativeStatePublisher:
         board = state.opponent_stats.get(opponent, [])
         hero = state.opponent_heroes.get(opponent)
         hero_card = self.cards.get(hero) if hero else None
-        name = hero_card.name if hero_card else (f"Opponent {opponent}" if opponent else "Opponent not observed")
+        name = hero_card.name if hero_card else (self.tr("Opponent {opponent}", opponent=opponent) if opponent else self.tr("Opponent not observed"))
         seen = state.opponent_rounds.get(opponent)
         age = max(0, state.round-seen) if seen is not None else None
         return opponent, board, {"name": name, "seen_round": seen, "age": age,
-                                 "board": [self._minion(minion, self.cards) for minion in board],
-                                 "threat": list(threat_summary(board, self.cards).signals)}
+                                 "board": [self._minion(minion) for minion in board],
+                                 "threat": list(threat_summary(board, self.cards, self.tr).signals)}
 
-    def _odds_payload(self, own: list[MinionStats], enemy: list[MinionStats]) -> dict:
+    def _battle_line(self, message: str) -> str:
+        return battle_line(message, self.locale)
+
+    def _report_detail(self, report: CombatReport, age: int | None) -> str:
+        if self.locale != "zhCN" or not report.trials:
+            return self._battle_line(report.message)
+        description = self.tr(
+            "Incomplete baseline: unmodelled observed effects are excluded; this result can be biased."
+            if report.baseline else "Board-only estimate; hero/trinket/quest/spell effects excluded."
+        )
+        if age is not None:
+            description += self.tr("opponent observation is {age} rounds old.", age=age)
+        return description
+
+    def _odds_payload(self, own: list[MinionStats], enemy: list[MinionStats], age: int | None) -> dict:
         if not own:
-            return {"state": "waiting", "title": "Win chance awaiting your board",
-                    "detail": "Need observed friendly minions before an estimate can run.",
+            return {"state": "waiting", "title": self.tr("Win chance awaiting your board"),
+                    "detail": self.tr("Need observed friendly minions before an estimate can run."),
                     "modelled": [], "blockers": []}
         if not enemy:
-            return {"state": "waiting", "title": "Win chance awaiting opponent",
-                    "detail": "Need a last-observed opponent board before an estimate can run.",
+            return {"state": "waiting", "title": self.tr("Win chance awaiting opponent"),
+                    "detail": self.tr("Need a last-observed opponent board before an estimate can run."),
                     "modelled": [], "blockers": []}
         report = self.report
         if report is None or report.key != self._model_key:
-            return {"state": "calculating", "title": "Calculating hypothetical win chance…",
-                    "detail": "Observed boards only; a quick result is refined in the background.",
+            return {"state": "calculating", "title": self.tr("Calculating hypothetical win chance…"),
+                    "detail": self.tr("Observed boards only; a quick result is refined in the background."),
                     "modelled": [], "blockers": []}
         if report.trials:
-            return {"state": "ready", "title": "Incomplete baseline win chance" if report.baseline else "Hypothetical win chance", "detail": report.message,
+            return {"state": "ready", "title": self.tr("Incomplete baseline win chance") if report.baseline else self.tr("Hypothetical win chance"), "detail": self._report_detail(report, age),
                     "win": report.win, "loss": report.loss, "tie": report.tie,
-                    "first_attacker": report.first_attacker, "modelled": list(report.modelled),
-                    "blockers": list(report.blockers), "baseline": report.baseline,
+                    "first_attacker": self._battle_line(report.first_attacker),
+                    "modelled": [self._battle_line(line) for line in report.modelled],
+                    "blockers": [self._battle_line(line) for line in report.blockers], "baseline": report.baseline,
                     "dealt": list(report.dealt) if report.dealt else None,
                     "received": list(report.received) if report.received else None,
                     "interval": list(report.interval) if report.interval else None,
-                    "sample_error": report.sample_error, "confidence": report.confidence,
+                    "sample_error": report.sample_error, "confidence": self.tr(report.confidence),
                     "scenario": list(report.scenario) if report.scenario else None,
-                    "scenario_detail": report.scenario_detail, "stage": report.stage}
-        return {"state": "unavailable", "title": "Win chance unavailable", "detail": report.message,
-                "modelled": list(report.modelled), "blockers": list(report.blockers)}
+                    "scenario_detail": self._battle_line(report.scenario_detail), "stage": report.stage}
+        return {"state": "unavailable", "title": self.tr("Win chance unavailable"), "detail": self._report_detail(report, age),
+                "modelled": [self._battle_line(line) for line in report.modelled], "blockers": [self._battle_line(line) for line in report.blockers]}
+
+    def _position_payload(self) -> dict:
+        result = self.positioning
+        if result is None:
+            return {}
+        base = result.current.win + .5 * result.current.tie
+        improved = result.best.win + .5 * result.best.tie
+        # Ignore minor movement in the estimate and near-equivalent orders.
+        if result.best.order == result.current.order or improved - base < .10:
+            return {}
+        board = {item.entity_id: item for item in self.state.board_stats}
+        if not all(entity_id in board for entity_id in result.best.order):
+            return {}
+        return {"order": [self._minion(board[entity_id])["name"] for entity_id in result.best.order],
+                "reason": "按从左到右排列。对比了最近见过的对手场面，结果会随对手换牌或调整站位而变。",
+                "base": base, "estimate": improved}
 
     def _payload_locked(self) -> dict:
         state = self.state
+        day = datetime.now(timezone.utc).date()
+        if self.locale == "zhCN" and self._meta_day != day:
+            self._meta_day = day
+            self._meta = MetaCatalog.load(self.client_build, self.data_dir / "meta-stats.json", day)
         captured = state.in_combat and state.combat_round == state.round
         own = state.combat_board if captured else state.board_stats
         _, enemy, opponent = self._opponent()
         phase = "combat" if state.in_combat else "recruit" if state.active else "waiting"
-        return {"schema": 1, "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        return {"schema": 1, "demo": self.demo, "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "phase": phase, "round": state.round, "tier": state.tavern_tier if state.local_player else None,
                 "gold": state.gold, "health": state.health, "armor": state.armor,
-                "status": self.card_status if "Loading" in self.card_status else state.stream_status,
-                "board": [self._minion(minion, self.cards) for minion in own],
-                "opponent": opponent, "odds": self._odds_payload(own, enemy),
-                "recruit_plan": recruit_plan(state, self.cards) if phase == "recruit" else [],
+                "status": log_status(self.card_status if "Loading" in self.card_status else state.stream_status, self.locale),
+                "board": [self._minion(minion) for minion in own],
+                "opponent": opponent, "odds": self._odds_payload(own, enemy, opponent["age"]),
+                "recruit_plan": recruit_plan(state, self.cards, self.tr, shop_first=self.locale == "zhCN") if phase == "recruit" else [],
+                "advisor": recruit_advice(state, self.cards, self.report, self._meta) if self.locale == "zhCN" else {},
+                "positioning": self._position_payload(),
                 "turn_plan": turn_plan(state, self.cards) if phase == "recruit" else [],
-                "combat_factors": combat_reasons(own, enemy, self.report, self.cards) if phase == "combat" else [],
+                "combat_factors": combat_reasons(own, enemy, self.report, self.cards, self.tr) if phase == "combat" else [],
                 "coverage": coverage_inspector(own + enemy, self.cards)}
 
     def _write_locked(self) -> None:
@@ -131,6 +182,16 @@ class NativeStatePublisher:
             # ahead of the first revealed combat board in the one-item worker.
             if own and enemy:
                 self._worker.submit(own, enemy, self.cards, tiers, True, age, True)
+        can_position = (self._positioning and state.active and not state.in_combat and not state.choice
+                        and not state.special_shop and not state.log_capped
+                        and len(own) >= 2 and enemy and seen is not None and age <= 2)
+        position_key = key if can_position else None
+        if position_key != self._position_key:
+            self._position_key = position_key
+            self.positioning = None
+            self._position_generation = (
+                self._positioning.submit(own, enemy, self.cards, tiers, age) if position_key else None
+            )
 
     def publish(self, state: BattlegroundsState) -> None:
         with self._lock:
@@ -152,24 +213,38 @@ class NativeStatePublisher:
                     self.on_prediction(copy.deepcopy(self.state), report)
                 self._write_locked()
 
+    def _receive_positioning(self, generation, result) -> None:
+        with self._lock:
+            if not self._closed and generation == self._position_generation:
+                self.positioning = result
+                self._write_locked()
+
     def close(self) -> None:
         with self._lock:
             self._closed = True
         self._worker.close()
+        if self._positioning:
+            self._positioning.close()
 
 
 def run_native_feed(args, data_dir: Path) -> None:
     """Run a non-GUI local tracker backend until the AppKit host terminates it."""
     paths = HearthstonePaths.current()
+    build = ""
     if not args.demo and args.log is None:
         for notice in ensure_power_logging(paths):
             logging.info(notice)
         if sys.platform == "darwin":
             installation = discover_installation()
-            if installation:
+            if installation and (installation / "Hearthstone.app/Contents/Info.plist").is_file():
                 logging.info(ensure_client_logging(installation))
+                try:
+                    with (installation / "Hearthstone.app/Contents/Info.plist").open("rb") as file:
+                        build = str(plistlib.load(file).get("CFBundleVersion", ""))
+                except (OSError, ValueError, plistlib.InvalidFileException):
+                    logging.info("Unable to read Hearthstone build for version-specific advice")
     output = args.state_file or data_dir / "native_overlay_state.json"
-    publisher = NativeStatePublisher(output, data_dir, args.locale, args.demo)
+    publisher = NativeStatePublisher(output, data_dir, args.locale, args.demo, client_build=build)
     stopped = threading.Event()
 
     def request_stop(*_):
@@ -199,27 +274,32 @@ def run_native_feed(args, data_dir: Path) -> None:
         parser = BattlegroundsParser(publish, "1" if args.demo else args.player_id, publish_interval=.1)
 
         def load_cards() -> None:
-            cards = CardsDatabase(data_dir, args.locale)
-            count = 0
-            try:
-                count = cards.load()
-            except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
-                logging.warning("Card cache unreadable: %s", exc)
+            def open_cards(locale: str) -> CardsDatabase:
+                cards = CardsDatabase(data_dir, locale)
+                count = 0
+                try:
+                    count = cards.load()
+                except (OSError, ValueError, TypeError, KeyError, IndexError):
+                    logging.exception("Card cache unreadable for %s", locale)
+                if not args.demo and (not count or args.refresh_cards):
+                    fresh = CardsDatabase(data_dir, locale)
+                    try:
+                        fresh.refresh()
+                        return fresh
+                    except (OSError, ValueError):
+                        logging.exception("Card download failed for %s", locale)
+                return cards
+
+            # Combat coverage examines English rule text. Join only the display
+            # names by card ID so switching languages cannot alter the simulator.
+            rules_locale = "enUS" if args.locale == "zhCN" else args.locale
+            cards = open_cards(rules_locale)
+            if args.locale != rules_locale:
+                cards = cards.with_display_names(open_cards(args.locale))
             if args.demo:
                 from demo import TRAINING_CARDS
-                cards.add(TRAINING_CARDS)
-                publisher.publish_cards(cards, "Training cards + local reference · demo history is temporary")
-                return
-            if count:
-                publisher.publish_cards(cards, f"{count} cards cached locally")
-            if not count or args.refresh_cards:
-                fresh = CardsDatabase(data_dir, args.locale)
-                try:
-                    count = fresh.refresh()
-                    publisher.publish_cards(fresh, f"{count} cards cached locally")
-                except Exception as exc:
-                    logging.warning("Card download failed: %s", exc)
-                    publisher.publish_cards(cards, "Card download failed; using cache" if count else "Card download failed; displaying card IDs")
+                cards.add([replace(card, name=publisher.tr(card.name)) for card in TRAINING_CARDS])
+            publisher.publish_cards(cards, "Local card reference loaded")
 
         threading.Thread(target=load_cards, name="native-card-reference", daemon=True).start()
         tailer = None

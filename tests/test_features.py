@@ -36,7 +36,7 @@ class FeatureParserTests(unittest.TestCase):
             self.parser.consume(line)
 
     def test_actual_costs_and_unknown_cost(self):
-        self.assertEqual(self.parser.state.action_costs, {"Upgrade": 5, "Refresh": 1, "Buy": 3})
+        self.assertEqual(self.parser.state.action_costs, {"Upgrade": 5, "Refresh": 1, "Freeze": 0, "Buy": 3})
         self.parser.consume("TAG_CHANGE Entity=50 tag=COST value=4")
         self.assertEqual(self.parser.state.action_costs["Upgrade"], 4)
         self.parser.consume("TAG_CHANGE Entity=50 tag=ZONE value=SETASIDE")

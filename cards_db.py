@@ -1,8 +1,9 @@
 """Local, free HearthstoneJSON cache and Battlegrounds card lookup."""
 from __future__ import annotations
 
+import copy
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 from urllib.request import Request, urlopen
@@ -87,8 +88,21 @@ class CardsDatabase:
         self._index.update({card.card_id: card for card in cards})
         self._pool.update(card.card_id for card in cards if card.card_type == "MINION" and card.tier is not None)
 
+    def with_display_names(self, localized: CardsDatabase) -> CardsDatabase:
+        """Use localized names without changing the rule text, tags, or card pool."""
+        result = copy.copy(self)
+        result._index = {
+            card_id: replace(card, name=label.name) if (label := localized.get(card_id)) else card
+            for card_id, card in self._index.items()
+        }
+        result._pool = self._pool.copy()
+        return result
+
     def get(self, card_id: str) -> Card | None:
         return self._index.get(card_id)
+
+    def in_pool(self, card_id: str) -> bool:
+        return card_id in self._pool
 
     def by_tier(self, tier: int) -> list[Card]:
         return sorted((c for c in self._index.values() if c.tier == tier and c.card_id in self._pool), key=lambda c: (c.minion_type, c.name))

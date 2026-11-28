@@ -14,6 +14,7 @@ from typing import Iterable
 from advisor import threat_summary
 from cards_db import Card, CardsDatabase
 from combat import CombatReport, coverage, simulate
+from native_zh import translate
 from parser import BattlegroundsState, MinionStats
 
 
@@ -25,28 +26,31 @@ def _total(board: Iterable[MinionStats]) -> tuple[int | None, int | None]:
 
 
 def combat_reasons(friendly: list[MinionStats], enemy: list[MinionStats], report: CombatReport | None,
-                   cards: CardsDatabase) -> list[str]:
+                   cards: CardsDatabase, tr=translate) -> list[str]:
     """Observed contributors to a combat result, not a causal proof or hidden-data guess."""
     lines = []
     own_attack, own_health = _total(friendly)
     enemy_attack, enemy_health = _total(enemy)
     if own_attack is not None and enemy_attack is not None:
-        lines.append(f"Observed board stats · you {own_attack}/{own_health} vs opponent {enemy_attack}/{enemy_health}.")
+        lines.append(tr("Observed board stats · you {own_attack}/{own_health} vs opponent {enemy_attack}/{enemy_health}.",
+                        own_attack=own_attack, own_health=own_health, enemy_attack=enemy_attack, enemy_health=enemy_health))
     own_keywords = Counter(keyword for minion in friendly for keyword in minion.keywords)
     enemy_keywords = Counter(keyword for minion in enemy for keyword in minion.keywords)
     for keyword, label in (("TAUNT", "Taunt"), ("DIVINE_SHIELD", "Divine Shield"),
                            ("POISONOUS", "Poisonous"), ("VENOMOUS", "Venomous"),
                            ("REBORN", "Reborn"), ("WINDFURY", "Windfury")):
         if own_keywords[keyword] != enemy_keywords[keyword]:
-            lines.append(f"{label} count · you {own_keywords[keyword]} vs opponent {enemy_keywords[keyword]}.")
+            lines.append(tr("{keyword} count · you {own} vs opponent {enemy}.", keyword=tr(label),
+                            own=own_keywords[keyword], enemy=enemy_keywords[keyword]))
     if report:
         if report.first_attacker:
-            lines.append(report.first_attacker)
+            lines.append(tr(report.first_attacker))
         if report.dealt or report.received:
-            lines.append(f"Conditional damage · deal {report.dealt or '—'} / receive {report.received or '—'}.")
+            lines.append(tr("Conditional damage · deal {dealt} / receive {received}.",
+                            dealt=report.dealt or "—", received=report.received or "—"))
         if report.baseline:
-            lines.append("Incomplete baseline: listed effects were excluded, so this is a directional scenario rather than full-rules odds.")
-    return lines or ["Waiting for complete observed board stats before explaining combat factors."]
+            lines.append(tr("Incomplete baseline: listed effects were excluded, so this is a directional scenario rather than full-rules odds."))
+    return lines or [tr("Waiting for complete observed board stats before explaining combat factors.")]
 
 
 def coverage_inspector(board: list[MinionStats], cards: CardsDatabase) -> dict[str, tuple[str, ...]]:
@@ -170,14 +174,15 @@ def _candidate_orders(board: list[MinionStats]) -> list[list[MinionStats]]:
 
 def positioning_analysis(friendly: list[MinionStats], enemy: list[MinionStats], cards: CardsDatabase,
                          tiers: tuple[int | None, int | None], trials: int = 220,
-                         opponent_age: int = 0) -> PositioningAnalysis | None:
+                         opponent_age: int = 0, require_full_coverage: bool = False) -> PositioningAnalysis | None:
     """Evaluate bounded local arrangements against an observed opponent board only."""
     if not friendly or not enemy or len(friendly) > 7 or len(enemy) > 7:
         return None
     options = []
-    for index, order in enumerate(_candidate_orders(friendly)):
-        report = simulate(order, enemy, cards, tiers, trials=trials, seed=7300 + index,
-                          board_only=True, opponent_age=opponent_age, allow_baseline=True)
+    for order in _candidate_orders(friendly):
+        report = simulate(order, enemy, cards, tiers, trials=trials, seed=7300,
+                          board_only=True, opponent_age=opponent_age, allow_baseline=not require_full_coverage,
+                          _sensitivity=False)
         if not report.trials:
             return None
         options.append(PositioningOption(tuple(m.entity_id for m in order), report.win, report.loss, report.tie, report.baseline))
@@ -195,8 +200,9 @@ def positioning_analysis(friendly: list[MinionStats], enemy: list[MinionStats], 
 
 class PositioningWorker:
     """Latest-only worker for local board-order comparisons."""
-    def __init__(self, on_result) -> None:
+    def __init__(self, on_result, *, require_full_coverage: bool = False) -> None:
         self.on_result = on_result
+        self.require_full_coverage = require_full_coverage
         self._queue: queue.Queue = queue.Queue(maxsize=1)
         self._stop, self._lock = threading.Event(), threading.Lock()
         self._generation = 0
@@ -221,7 +227,8 @@ class PositioningWorker:
             except queue.Empty:
                 continue
             try:
-                result = positioning_analysis(friendly, enemy, cards, tiers, opponent_age=age)
+                result = positioning_analysis(friendly, enemy, cards, tiers, opponent_age=age,
+                                              require_full_coverage=self.require_full_coverage)
             except Exception:
                 result = None
             with self._lock:

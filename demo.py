@@ -29,9 +29,11 @@ def setup_lines() -> list[str]:
     entity(30, "DEMO_SHIELD", "MINION", 2, ATK=4, HEALTH=3, ZONE_POSITION=1, DIVINE_SHIELD=1)
     entity(31, "DEMO_BEAST", "MINION", 2, ATK=5, HEALTH=4, ZONE_POSITION=2)
     entity(32, "DEMO_HERO", "HERO", 2, PLAYER_TECH_LEVEL=2, HEALTH=30)
+    lines.extend(["Player EntityID=9 PlayerID=2", "tag=BACON_DUMMY_PLAYER value=1"])
     entity(50, "TB_BaconShopTechUp03_Button", "GAME_MODE_BUTTON", 1, COST=5)
     entity(51, "TB_BaconShop_8p_Reroll_Button", "GAME_MODE_BUTTON", 1, COST=1)
     entity(52, "TB_BaconShop_DragBuy", "MOVE_MINION_HOVER_TARGET", 1, COST=3)
+    entity(53, "TB_BaconShopLockAll_Button", "GAME_MODE_BUTTON", 1, COST=0)
     return lines
 
 

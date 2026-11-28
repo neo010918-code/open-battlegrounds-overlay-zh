@@ -1,89 +1,56 @@
-# Open Battlegrounds Overlay
+# Open Battlegrounds Overlay 中文版
 
-Free, local-first macOS and Windows overlay for Hearthstone Battlegrounds.
+一个在 macOS 上运行的《炉石传说》酒馆战棋浮窗。它从本机的 `Power.log` 读取可见局面，在招募阶段给出中文操作和运营建议。
 
-Open Battlegrounds Overlay reads local `Power.log` files to present observed board, resource, opponent, and match-history information. It is an independent open-source companion project: it is **not affiliated with, approved by, or endorsed by Blizzard, Hearthstone, HSReplay, or HearthSim**.
+A Simplified Chinese macOS fork of [Open Battlegrounds Overlay](https://github.com/Oliviu-nbx/open-battlegrounds-overlay), with a local recruiting adviser. The upstream Windows/Tk overlay and build scripts are also included.
 
-## Privacy and boundaries
+![macOS 中文浮窗，模拟对局中推荐龙体系的核心牌](docs/screenshots/recruit-advice-zh.png)
 
-- Reads local `Power.log` files. It does **not** inject into, automate, click, inspect, or modify the Hearthstone process.
-- Requires no account and does not upload game logs, match data, account names, or game state.
-- Card metadata and artwork can be requested from public sources on demand when they are not already cached locally. This is not a claim of zero network access.
-- Free and open source under the [MIT License](LICENSE).
-- Public-project scope is macOS and Windows desktop only—not iOS, Android, or a web app.
+*截图来自模拟对局。*
 
-## Combat estimates
+## 功能
 
-Combat odds are **hypothetical board-only estimates** shown only after both combat boards are revealed in the local log. They are not predictions of hidden information or a complete current-patch combat engine.
+- **操作顺序**。结合场上随从、手牌、商店、金币和血甲，在已识别的机制范围内比较购买、打出、出售、升本、刷新、冻结和部分法术或英雄技能。显示首选动作、可行后续和备选。
+- **运营方向**。前期看过渡和经济，中期比较核心牌和转型成本，后期看配套和上限。残血时提高即时战力的权重。阵容路线注明适用版本和模式。
+- **对手与战斗**。基于日志中最近见过的对手场面给出参考。战斗估算显示模拟覆盖范围。部分机制未覆盖时，面板会提示。站位建议只在双方场面可用且模拟覆盖足够时出现。
+- **本地运行**。建议由规则评分和短步搜索生成。无需账号或模型 API 密钥。对局日志与战绩留在本机，卡牌元数据和插图可按需从公开卡牌资料库获取。
 
-The simulator does not implement every card mechanic. When an observed board contains unsupported mechanics, the app labels the result an **Incomplete baseline** and lists excluded effects; it must not be interpreted as exact odds. Missing or invalid board information blocks a percentage rather than inventing one.
+`0.2.0` 内置 37.0.3 单排路线。版本不匹配时自动回到通用运营建议。符合条件的本地统计文件可增加阵容占比、前四率和登顶率参考。初始发布包只含攻略，样本统计由本地导入。格式见[阵容数据说明](docs/meta-data.md)。
 
-## Install and run
+## 在 macOS 上从源码运行
 
-### macOS
-
-Download the DMG from [Releases](../../releases), drag **Open Battlegrounds Overlay** to Applications, then open it. The current macOS build is unsigned and not notarized, so macOS may require Control-click → **Open** on another Mac.
-
-The native AppKit host is always-on-top and supports compatible full-screen spaces. It reads only local Power.log data. Source builds require macOS Command Line Tools:
+安装 Apple Command Line Tools。下列命令使用其 Python 3.9+ 和系统 AppKit。
 
 ```bash
-zsh native_macos/create_dmg.sh
+git clone https://github.com/neo010918-code/open-battlegrounds-overlay-zh.git
+cd open-battlegrounds-overlay-zh
+OPEN_BATTLEGROUNDS_PYTHON_RUNTIME=system zsh native_macos/build_native_overlay.sh
+open dist/OpenBattlegroundsOverlay.app
 ```
 
-### Windows
+若首次启动后助手仍在等日志，重开炉石并进入酒馆战棋模式。本地缓存、历史和设置存放在 `~/Library/Application Support/OpenBattlegroundsOverlay/`。菜单栏的「战棋」菜单可控制浮窗。
 
-Download and extract the Windows ZIP from [Releases](../../releases), then run `OpenBattlegroundsOverlay.exe` from the extracted folder. Windows uses a topmost Tk portable overlay and works best with Hearthstone in borderless/windowed mode. Do not expect reliable overlay behavior in exclusive full-screen mode.
-
-To build it on Windows with Python 3.11+ and Tk:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\windows\build_windows.ps1
-```
-
-### Run from source
-
-Use Python with Tk 8.6 or newer. Pillow is optional; without it, the app retains text and metadata fallbacks for card images.
+也可以用独立临时目录打开模拟对局，无需运行炉石。
 
 ```bash
-python3 -m pip install -r requirements.txt
-python3 main.py
+open -n dist/OpenBattlegroundsOverlay.app --args --demo --data-dir "$(mktemp -d)"
 ```
 
-On first run, the app can create the documented platform-specific Power logging configuration only when it is absent. Existing configuration is not overwritten. Mutable local data—including metadata cache, local history, and settings—stays outside the repository's tracked source files.
+在 macOS 上使用已有 Python 运行时生成 DMG，可运行 `zsh native_macos/create_dmg.sh`。本地产物使用自构建的应用，普通下载发布需另行完成签名和公证。Windows 构建见 [Windows README](windows/README.md)，中文版运营面板目前接入的是 macOS AppKit 界面。
 
-## Features
-
-- Local Power.log tailing with no game-client automation or process inspection.
-- Observed board, gold, tavern tier, shop costs, next-opponent summaries, and local match history.
-- Conservative board-only combat simulation with coverage disclosure and stale-observation warnings.
-- A native AppKit always-on-top host on macOS and a portable topmost Tk overlay on Windows.
-- Cached, on-demand card metadata and art with offline/name fallbacks.
-
-## Test
+## 开发与测试
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
 
-For a synthetic local demo that does not access game logs or persistent history:
+- `parser.py` 与 `native_feed.py` 读取本地日志、构建局面并向 AppKit 界面发送状态。
+- `recruit_advisor.py` 与 `meta_strategy.py` 负责招募搜索、运营权重和版本阵容。
+- `combat.py` 与 `insights.py` 负责战斗估算、站位比较和覆盖提示。
+- `native_macos/` 包含 macOS 浮窗源码和打包脚本。
 
-```bash
-python3 main.py --demo
-```
+欢迎提交问题和改进。复现问题时优先提供模拟局面或脱敏的最小日志片段。安全问题的报告方式见 [SECURITY.md](SECURITY.md)。
 
-## Local data and third-party material
+## 许可证
 
-The app's local journal stores card IDs, stats, and a hashed match identity—not account names. It never uploads Power.log, journal, account-name, or game-state data. Public card metadata and artwork may be fetched lazily from [HearthstoneJSON](https://hearthstonejson.com/) and, where documented by the app, the [BG Card Database](https://hsbg.cards/). Blizzard artwork, Hearthstone names, and card data are not relicensed under MIT.
-
-## Project layout
-
-- `main.py` — application entry point and local-log orchestration
-- `parser.py`, `config.py`, `cards_db.py` — Power.log parsing, configuration, and metadata
-- `combat.py` — conservative simulation and coverage reporting
-- `overlay.py`, `ui.py`, `native_macos/` — desktop overlay hosts
-- `windows/` — Windows portable build scripts and notes
-- `tests/` — automated tests
-
-## License
-
-Source code is licensed under the [MIT License](LICENSE). See [SECURITY.md](SECURITY.md) for responsible vulnerability reporting.
+项目基于 [Oliviu-nbx/open-battlegrounds-overlay](https://github.com/Oliviu-nbx/open-battlegrounds-overlay)，保留上游提交历史、版权声明和 [MIT 许可证](LICENSE)。项目由社区独立开发。《炉石传说》名称和游戏素材归其权利人所有。卡牌元数据来自 [HearthstoneJSON](https://hearthstonejson.com/) 等公开资料库，第三方素材适用各自条款。

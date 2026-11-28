@@ -1,9 +1,8 @@
 #!/bin/zsh
 # Double-click in Finder; use a modern Tk without depending on shell PATH.
-# main.py now opens the redesigned native interface, not the browser prototype.
+# Launch the cross-platform Tk overlay.
 cd "${0:A:h}" || exit 1
 for tracker_python in \
-    "$HOME/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3" \
     /opt/homebrew/bin/python3 /usr/local/bin/python3 \
     /Library/Frameworks/Python.framework/Versions/*/bin/python3(N); do
     if [[ -x "$tracker_python" ]] && "$tracker_python" -c \
