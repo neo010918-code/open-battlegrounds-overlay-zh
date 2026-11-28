@@ -31,3 +31,5 @@ Logs/
 native_overlay_state.json
 meta-stats.json
 ui_settings.json
+hero-stats.json
+learning-context.json

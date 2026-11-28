@@ -67,24 +67,27 @@ class MetaStrategyTests(unittest.TestCase):
         self.assertEqual(strategy.directions()[0]["title"], "龙 · 诗人留战斗增益")
 
     def test_only_current_patch_and_sample_scoped_rates_are_used(self):
-        payload = {"patch": PATCH, "mode": "solo", "scope": "公开样本 6500+",
-                   "start": "2026-11-18", "end": "2026-11-25", "population": 400,
-                   "routes": {"dragon_poet": {"games": 100, "first": 25, "top4": 75, "average": 3.5},
+        payload = {"patch": PATCH, "mode": "solo", "region": "cn", "bracket": "6500+", "scope": "公开样本 6500+",
+                   "url": "https://example.com/sample", "start": "2026-11-18", "end": "2026-11-25", "population": 6000,
+                   "routes": {"dragon_poet": {"games": 1500, "first": 375, "top4": 1125, "average": 3.5},
                               "beast_lobster": {"games": 2, "first": 2, "top4": 2, "average": 1}}}
         today = date(2026, 11, 28)
         with TemporaryDirectory() as folder:
             path = Path(folder) / "meta-stats.json"
             path.write_text(json.dumps(payload))
-            catalog = MetaCatalog.load("37.0.255790", path, today)
+            catalog = MetaCatalog.load("37.0.255790", path, today, "cn", "6500+")
             self.assertEqual(catalog.patch, PATCH)
             self.assertEqual(set(catalog.placements), {"dragon_poet"})
             feed = recruit_advice(self.state, self.cards, catalog=catalog)
             self.assertIn("登顶 25%", feed["directions"][0]["stats"])
             self.assertIn("占比 25%", feed["directions"][0]["stats"])
+            self.assertEqual(feed["directions"][0]["source_url"], payload["url"])
+            self.assertEqual(MetaCatalog.load("37.0.255790", path, today, "eu", "6500+").routes, ())
+            self.assertEqual(MetaCatalog.load("37.0.255790", path, today, "cn", "all").routes, ())
             self.assertEqual(MetaCatalog.load("37.0.255790", path, date(2026, 12, 1)).routes, ())
             self.assertEqual(MetaCatalog.load("37.2.256000", path, today).routes, ())
             path.write_text(json.dumps({**payload, "patch": "37.0.2"}))
-            self.assertEqual(MetaCatalog.load("37.0.255790", path, today).placements, {})
+            self.assertEqual(MetaCatalog.load("37.0.255790", path, today, "cn", "6500+").placements, {})
 
     def test_mode_metadata_survives_both_sync_streams_and_next_game(self):
         parser = BattlegroundsParser(lambda _: None)

@@ -11,7 +11,7 @@ from cards_db import Card, CardsDatabase
 from combat import coverage
 from demo import TRAINING_CARDS
 from native_feed import NativeStatePublisher
-from parser import BattlegroundsState, MinionStats
+from parser import BattlegroundsParser, BattlegroundsState, MinionStats
 
 
 def minion(identity: str, card_id: str, attack: int, health: int) -> MinionStats:
@@ -19,11 +19,45 @@ def minion(identity: str, card_id: str, attack: int, health: int) -> MinionStats
 
 
 class NativeFeedTests(unittest.TestCase):
-    def test_native_host_uses_original_game_style_combat_surface(self):
+    def test_named_gold_updates_survive_synced_stream_and_next_match(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state_file = root / "state.json"
+            publisher = NativeStatePublisher(state_file, root, locale="zhCN")
+            parser = BattlegroundsParser(publisher.publish, publish_interval=1)
+            try:
+                for player, name, gold in ((3, "示例牌手#1234", 6), (5, "另一个玩家#5678", 7)):
+                    for method, payload in (
+                        ("GameState.DebugPrintPower", "CREATE_GAME"),
+                        ("GameState.DebugPrintGame", "GameType=GT_BATTLEGROUNDS"),
+                        ("GameState.DebugPrintGame", f"PlayerID={player}, PlayerName={name}"),
+                        ("GameState.DebugPrintGame", "PlayerID=11, PlayerName=鲍勃"),
+                        ("PowerTaskList.DebugPrintPower", "CREATE_GAME"),
+                        ("PowerTaskList.DebugPrintPower", f"Player EntityID=8 PlayerID={player}"),
+                        ("PowerTaskList.DebugPrintPower", "Player EntityID=9 PlayerID=11"),
+                        ("PowerTaskList.DebugPrintPower", "tag=BACON_DUMMY_PLAYER value=1"),
+                        ("PowerTaskList.DebugPrintPower", f"TAG_CHANGE Entity={name} tag=RESOURCES value={gold}"),
+                        ("PowerTaskList.DebugPrintPower", f"TAG_CHANGE Entity={name} tag=RESOURCES_USED value=3"),
+                        ("PowerTaskList.DebugPrintPower", f"TAG_CHANGE Entity={name} tag=PLAYER_TECH_LEVEL value=4"),
+                        ("PowerTaskList.DebugPrintPower", "TAG_CHANGE Entity=鲍勃 tag=RESOURCES value=10"),
+                    ):
+                        parser.consume(f"D 23:00:00.0000000 {method}() - {payload}")
+                    parser.flush()
+                    payload = json.loads(state_file.read_text(encoding="utf-8"))
+                    self.assertEqual(parser.state.local_player, str(player))
+                    self.assertEqual((payload["phase"], payload["gold"], payload["tier"]), ("recruit", gold - 3, 4))
+                    self.assertNotIn(name, state_file.read_text(encoding="utf-8"))
+                    self.assertNotIn("等待读取玩家、金币", payload["advisor"]["notice"])
+            finally:
+                publisher.close()
+
+    def test_native_host_has_compact_phase_specific_display(self):
         source = (Path(__file__).resolve().parents[1] / "native_macos" / "OpenBattlegroundsOverlay.m").read_text(encoding="utf-8")
         self.assertIn("@interface CombatOddsView", source)
-        self.assertIn("战斗胜率估算", source)
-        self.assertIn("模拟覆盖 · 部分机制", source)
+        self.assertIn("战斗估算", source)
+        self.assertIn("部分机制", source)
+        self.assertIn("下一步", source)
+        self.assertNotIn("95%% 胜率区间", source)
         self.assertIn("酒馆战棋助手", source)
 
     def test_private_atomic_feed_contains_recruit_and_combat_data(self):

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import date
 import logging
 import json
 import os
@@ -57,9 +58,44 @@ def main() -> None:
     cli.add_argument("--replay", type=Path, help="Parse a recorded Power.log and print stats; no GUI or configuration changes")
     cli.add_argument("--native-feed", action="store_true", help="Run the private JSON feed for the native AppKit overlay")
     cli.add_argument("--state-file", type=Path, help="Native overlay JSON state file (used with --native-feed)")
+    learning = cli.add_mutually_exclusive_group()
+    learning.add_argument("--learning-status", action="store_true", help="Show replay learning and hero evidence status as JSON")
+    learning.add_argument("--import-public-log", type=Path, help="Import a publicly shared, documented Power.log")
+    learning.add_argument("--import-reviewed", type=Path, help="Import structured examples from public replays")
+    cli.add_argument("--source-url", help="Public HTTPS replay URL for --import-public-log")
+    cli.add_argument("--source-region", choices=("cn", "na", "eu", "ap", "international"))
+    cli.add_argument("--source-bracket", default="all", help="MMR group or tournament identifier for the source")
+    cli.add_argument("--source-date", type=date.fromisoformat, help="Match date for a public log outside a dated session folder")
     args = cli.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     data_dir = application_data_dir()
+    if args.learning_status or args.import_public_log or args.import_reviewed:
+        from hero_evidence import Cohort, LearningContext
+        from replay_learning import LOG_DAY, LearningStore, learning_status, public_log_replays, reviewed_replays
+        try:
+            if args.import_public_log or args.import_reviewed:
+                cards = CardsDatabase(data_dir)
+                if not cards.load():
+                    cli.error("Local card cache is required for replay review. Run the overlay once first.")
+                if args.import_public_log:
+                    if not args.source_url or not Cohort.parse({"ruleset": "build-0", "mode": "solo",
+                                                                 "region": args.source_region, "bracket": args.source_bracket}):
+                        cli.error("A public --source-url, --source-region and valid --source-bracket are required.")
+                    if not args.source_date and not LOG_DAY.search(args.import_public_log.parent.name):
+                        cli.error("--source-date is required for a log outside a dated session folder.")
+                    context = LearningContext(args.source_region, args.source_bracket)
+                    records = public_log_replays(args.import_public_log, cards, context, args.source_url, args.source_date)
+                else:
+                    records = reviewed_replays(args.import_reviewed, cards)
+                store = LearningStore(data_dir / "replay-learning.sqlite3")
+                try:
+                    store.learn(records)
+                finally:
+                    store.close()
+            print(json.dumps(learning_status(data_dir), indent=2, ensure_ascii=False))
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            cli.exit(2, f"Replay learning: {exc}\n")
+        return
     if args.history:
         if not (data_dir / "tracker.sqlite3").exists():
             print(json.dumps({"schema": 1, "matches": []}))

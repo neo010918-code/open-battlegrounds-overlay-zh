@@ -20,8 +20,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIconFile</key><string>OpenBattlegroundsOverlay.icns</string>
   <key>CFBundleName</key><string>Open Battlegrounds Overlay</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.2.0</string>
-  <key>CFBundleVersion</key><string>2</string>
+  <key>CFBundleShortVersionString</key><string>0.3.3</string>
+  <key>CFBundleVersion</key><string>9</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>LSUIElement</key><false/>
 </dict>
@@ -36,7 +36,7 @@ rm -rf "$RESOURCES/tracker" "$RESOURCES/tracker_seed" "$RESOURCES/python-runtime
 mkdir -p "$RESOURCES/tracker" "$RESOURCES/tracker_seed/data"
 cp "$ROOT/assets/OpenBattlegroundsOverlay.icns" "$RESOURCES/OpenBattlegroundsOverlay.icns"
 cp "$ROOT/LICENSE" "$RESOURCES/LICENSE"
-for source in advisor.py cards_db.py combat.py config.py demo.py history.py insights.py main.py meta_strategy.py native_feed.py native_zh.py parser.py recruit_advisor.py; do
+for source in advisor.py cards_db.py combat.py config.py demo.py hero_evidence.py history.py insights.py main.py meta_strategy.py native_feed.py native_zh.py parser.py recruit_advisor.py replay_learning.py; do
   cp "$ROOT/$source" "$RESOURCES/tracker/$source"
 done
 for cards in cards.json cards.zhCN.json; do

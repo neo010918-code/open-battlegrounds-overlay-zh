@@ -23,6 +23,14 @@ class RecruitPlannerTests(unittest.TestCase):
             Card("BG28_897", "酒馆菜品香蕉", 1, None, None, "Neutral", "Give a minion +2/+2.", card_type="BATTLEGROUND_SPELL"),
             Card("BG36_624", "修理", 3, None, None, "Neutral", "Give a minion +4/+8.", card_type="BATTLEGROUND_SPELL"),
             Card("BG20_GEM", "鲜血宝石", None, None, None, "Neutral", "Give a minion +1/+1.", card_type="SPELL"),
+            Card("BG31_880", "联盟旗帜", 1, None, None, "Neutral",
+                 "Choose One - Give a minion +3/+1; or +1/+3.", card_type="BATTLEGROUND_SPELL"),
+            Card("BG35_910", "燃焰", None, None, None, "Neutral",
+                 "Give a minion +4/+4. (Improved by each Elemental you played this turn!)",
+                 card_type="BATTLEGROUND_SPELL"),
+            Card("BG33_814", "友方悬赏令", None, None, None, "Neutral",
+                 "Get a random minion of your most common type.", card_type="SPELL"),
+            Card("TB_BaconShop_Triples_01", "三连奖励", None, None, None, "Neutral", card_type="SPELL"),
             Card("TB_BaconShop_HP_010", "圣光恩泽", None, None, None, "Neutral", "Give a minion Divine Shield.", card_type="HERO_POWER"),
         ])
         self.weak = minion("A", "a", 1, 1)
@@ -102,6 +110,36 @@ class RecruitPlannerTests(unittest.TestCase):
         self.assertEqual(self.top(gold=0, action_costs={}, hand_size=1, hand_actions=[gem],
                                   blood_gem_size=(2, 4))["kind"], "spell")
 
+    def test_free_friendly_bounty_rechecks_after_receiving_the_random_card(self):
+        bounty = ObservedCard("bounty", "BG33_814", "", 0, True)
+        setup = {"gold": 0, "hand_size": 1, "hand_actions": [bounty], "action_costs": {}}
+        self.assertEqual(self.top(**setup)["steps"], ["使用友方悬赏令"])
+        self.assertFalse(self.advice(board_stats=[self.weak], **setup)["plans"])
+
+    def test_triple_reward_is_free_even_when_log_omits_cost(self):
+        reward = ObservedCard("reward", "TB_BaconShop_Triples_01", "", playable=True,
+                              script_data=(("TAG_SCRIPT_DATA_NUM_1", 6),))
+        advice = self.top(gold=0, action_costs={}, hand_size=1, hand_actions=[reward])
+        self.assertEqual(advice["kind"], "discover")
+        self.assertEqual(advice["steps"], ["使用三连奖励"])
+        self.assertIn("6 本", advice["reason"])
+        self.assertFalse(self.advice(gold=0, action_costs={}, hand_size=1,
+                                    hand_actions=[replace(reward, cost=2)])["plans"])
+
+    def test_shop_alliance_flag_can_be_bought_and_the_branch_is_named(self):
+        flag = ObservedCard("flag", "BG31_880", "", 1, True)
+        advice = self.top(gold=1, action_costs={}, shop_spells=[flag])
+        self.assertEqual(advice["kind"], "buy_spell")
+        self.assertRegex(advice["steps"][1], r"使用联盟旗帜（选 \+(?:1/\+3|3/\+1)）")
+
+    def test_growing_spell_uses_observed_size(self):
+        kindle = ObservedCard("kindle", "BG35_910", "", 0, True,
+                              (("TAG_SCRIPT_DATA_NUM_1", 9), ("TAG_SCRIPT_DATA_NUM_2", 9)))
+        advice = self.top(gold=0, action_costs={}, hand_size=1, hand_actions=[kindle])
+        self.assertIn("+9/+9", advice["reason"])
+        self.assertFalse(self.advice(gold=0, action_costs={}, hand_size=1,
+                                    hand_actions=[replace(kindle, script_data=())])["plans"])
+
     def test_special_shop_and_choice_suspend_regular_recommendations(self):
         self.assertEqual(self.advice(special_shop=True)["goal"], "特殊酒馆")
         self.assertEqual(self.advice(log_capped=True)["goal"], "日志已暂停")
@@ -142,6 +180,26 @@ class DecisionLogTests(unittest.TestCase):
         self.send("TAG_CHANGE Entity=2 tag=BACON_CURRENT_COMBAT_PLAYER_ID value=4")
         self.assertFalse(self.parser.state.shop_verified)
         self.assertEqual(self.parser.state.shop_stats, [])
+
+    def test_health_cost_of_shop_spell_does_not_hide_gold_cost_of_minions(self):
+        self.send("FULL_ENTITY - Creating ID=14 CardID=BG_TEST_A", "tag=CARDTYPE value=MINION",
+                  "tag=CONTROLLER value=11", "tag=ZONE value=PLAY",
+                  "FULL_ENTITY - Creating ID=15 CardID=BG28_571", "tag=CARDTYPE value=BATTLEGROUND_SPELL",
+                  "tag=CONTROLLER value=11", "tag=ZONE value=PLAY", "tag=BACON_COSTS_HEALTH_TO_BUY value=1",
+                  "FULL_ENTITY - Creating ID=16 CardID=TB_BaconShop_DragBuy", "tag=CONTROLLER value=3",
+                  "tag=ZONE value=PLAY", "tag=COST value=3")
+        self.assertEqual(self.parser.state.action_costs["Buy"], 3)
+        self.send("TAG_CHANGE Entity=14 tag=BACON_COSTS_HEALTH_TO_BUY value=1")
+        self.assertNotIn("Buy", self.parser.state.action_costs)
+
+    def test_recruit_activate_attack_block_preserves_shopping_phase(self):
+        self.send("TAG_CHANGE Entity=GameEntity tag=TURN value=5",
+                  "BLOCK_START BlockType=ATTACK Entity=[entityName=水果商贩 id=16 zone=PLAY cardId=BG36_346 player=3]")
+        self.assertFalse(self.parser.state.in_combat)
+        self.assertTrue(self.parser.state.shopping_open)
+        self.send("TAG_CHANGE Entity=GameEntity tag=TURN value=6", "BLOCK_START BlockType=ATTACK Entity=16")
+        self.assertTrue(self.parser.state.in_combat)
+        self.assertFalse(self.parser.state.shopping_open)
 
     def test_complete_discover_choices_are_observed_and_cleared(self):
         self.send("D 00:00:00 GameState.DebugPrintEntityChoices() - id=1 Player=测试玩家 TaskList=7 ChoiceType=GENERAL CountMin=1 CountMax=1",

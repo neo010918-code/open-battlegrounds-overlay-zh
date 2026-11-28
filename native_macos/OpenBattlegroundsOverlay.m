@@ -1,21 +1,5 @@
 #import <Cocoa/Cocoa.h>
 
-static NSString *OBString(id value) {
-    return (!value || value == [NSNull null]) ? @"—" : [value description];
-}
-
-static NSString *OBPercentage(id value) {
-    if (!value || value == [NSNull null]) return @"—";
-    return [NSString stringWithFormat:@"%.1f%%", [value doubleValue] * 100.0];
-}
-
-static NSString *OBNumberRange(NSArray *values) {
-    if (![values isKindOfClass:[NSArray class]] || values.count == 0) return @"—";
-    NSMutableArray<NSString *> *parts = [NSMutableArray array];
-    for (id value in values) [parts addObject:OBString(value)];
-    return [parts componentsJoinedByString:@"–"];
-}
-
 @interface GameOverlayPanel : NSPanel
 @end
 
@@ -24,88 +8,149 @@ static NSString *OBNumberRange(NSArray *values) {
 - (BOOL)canBecomeMain { return NO; }
 @end
 
-@interface CombatOddsView : NSView
-@property(nonatomic, copy) NSString *title;
-@property(nonatomic, copy) NSString *detail;
-@property(nonatomic, copy) NSString *stage;
-@property(nonatomic, strong) NSNumber *win;
-@property(nonatomic, strong) NSNumber *tie;
-@property(nonatomic, strong) NSNumber *loss;
-@property(nonatomic) BOOL ready;
-@property(nonatomic) BOOL baseline;
+static const CGFloat OBPanelWidth = 346;
+static const CGFloat OBPadding = 14;
+
+static NSColor *OBColor(uint32_t rgb) {
+    return [NSColor colorWithSRGBRed:((rgb >> 16) & 255) / 255.0
+                               green:((rgb >> 8) & 255) / 255.0 blue:(rgb & 255) / 255.0 alpha:1];
+}
+
+static NSString *OBText(id value) {
+    return [value isKindOfClass:NSString.class] ? value : @"";
+}
+
+static NSNumber *OBNumber(id value) {
+    return [value isKindOfClass:NSNumber.class] ? value : nil;
+}
+
+static NSArray *OBArray(id value) {
+    return [value isKindOfClass:NSArray.class] ? value : @[];
+}
+
+static NSDictionary *OBDictionary(id value) {
+    return [value isKindOfClass:NSDictionary.class] ? value : @{};
+}
+
+@interface OverlaySection : NSView
+@end
+
+@implementation OverlaySection
+- (BOOL)isFlipped { return YES; }
+@end
+
+static OverlaySection *OBSection(NSView *parent, NSRect frame, NSColor *fill, NSColor *border) {
+    OverlaySection *section = [[OverlaySection alloc] initWithFrame:frame];
+    section.wantsLayer = YES;
+    section.layer.backgroundColor = fill.CGColor;
+    section.layer.borderColor = border.CGColor;
+    section.layer.borderWidth = border ? 1.0 : 0;
+    section.layer.cornerRadius = 9;
+    [parent addSubview:section];
+    return section;
+}
+
+static NSTextField *OBLabel(NSString *string, NSFont *font, NSColor *color) {
+    NSTextField *label = [NSTextField labelWithString:string];
+    label.font = font;
+    label.textColor = color;
+    label.lineBreakMode = NSLineBreakByTruncatingTail;
+    label.maximumNumberOfLines = 1;
+    return label;
+}
+
+static CGFloat OBPlaceText(NSView *parent, NSString *text, CGFloat x, CGFloat y, CGFloat width,
+                           NSFont *font, NSColor *color, NSUInteger lines) {
+    NSTextField *label = OBLabel(text, font, color);
+    CGFloat lineHeight = ceil(font.ascender - font.descender + font.leading) + 3;
+    CGFloat height = lineHeight;
+    if (lines > 1) {
+        label.maximumNumberOfLines = lines;
+        label.lineBreakMode = NSLineBreakByCharWrapping;
+        NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
+        style.lineBreakMode = label.lineBreakMode;
+        NSRect textBounds = [text boundingRectWithSize:NSMakeSize(width - 4, CGFLOAT_MAX)
+            options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading
+            attributes:@{NSFontAttributeName: font, NSParagraphStyleAttributeName: style}];
+        height = MAX(lineHeight, MIN(lines * lineHeight, ceil(NSHeight(textBounds)) + 4));
+    }
+    label.frame = NSMakeRect(x, y, width, height);
+    [parent addSubview:label];
+    return y + height;
+}
+
+static CGFloat OBPlaceOrder(NSView *parent, NSArray<NSString *> *order, CGFloat y, CGFloat width) {
+    NSFont *font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+    NSDictionary *attributes = @{NSFontAttributeName: font};
+    NSString *line = @"";
+    for (NSString *name in order) {
+        NSString *token = [name isEqualToString:order.firstObject] && !line.length ? name :
+                          [@"→ " stringByAppendingString:name];
+        NSString *candidate = line.length ? [NSString stringWithFormat:@"%@  %@", line, token] : token;
+        if (line.length && [candidate sizeWithAttributes:attributes].width > width - 5) {
+            y = OBPlaceText(parent, line, 12, y, width, font, OBColor(0xE7EDF7), 1);
+            line = token;
+        } else {
+            line = candidate;
+        }
+    }
+    return OBPlaceText(parent, line, 12, y, width, font, OBColor(0xE7EDF7), 1);
+}
+
+@interface CombatOddsView : OverlaySection
+- (instancetype)initWithFrame:(NSRect)frame probabilities:(NSArray<NSNumber *> *)probabilities partial:(BOOL)partial;
 @end
 
 @implementation CombatOddsView
 
-- (instancetype)initWithFrame:(NSRect)frame {
+- (instancetype)initWithFrame:(NSRect)frame probabilities:(NSArray<NSNumber *> *)probabilities partial:(BOOL)partial {
     self = [super initWithFrame:frame];
     if (!self) return nil;
+    CGFloat width = NSWidth(frame);
     self.wantsLayer = YES;
-    _title = @"战斗胜率";
-    _detail = @"等待读取双方场面";
-    _stage = @"本地模拟";
+    self.layer.backgroundColor = OBColor(0x19232F).CGColor;
+    self.layer.borderColor = OBColor(0x2D3D4F).CGColor;
+    self.layer.borderWidth = 1;
+    self.layer.cornerRadius = 9;
+    OBPlaceText(self, @"战斗估算", 12, 10, 120,
+                [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold], OBColor(0xD0DFEE), 1);
+    if (partial) {
+        NSTextField *warning = OBLabel(@"部分机制", [NSFont systemFontOfSize:11 weight:NSFontWeightMedium], OBColor(0xFFD28D));
+        warning.alignment = NSTextAlignmentRight;
+        warning.frame = NSMakeRect(width - 103, 10, 91, 17);
+        [self addSubview:warning];
+    }
+
+    NSArray *labels = @[@"胜", @"平", @"负"];
+    NSArray *colors = @[OBColor(0x84E2B3), OBColor(0xAEBEDF), OBColor(0xFFA69E)];
+    CGFloat column = (width - 24) / 3;
+    OverlaySection *bar = OBSection(self, NSMakeRect(12, 88, width - 24, 5), OBColor(0x2A3644), nil);
+    bar.layer.cornerRadius = 2.5;
+    bar.layer.masksToBounds = YES;
+    CGFloat offset = 0;
+    for (NSUInteger index = 0; index < labels.count; index++) {
+        CGFloat x = 12 + column * index;
+        OBPlaceText(self, labels[index], x, 34, column, [NSFont systemFontOfSize:11 weight:NSFontWeightMedium], colors[index], 1);
+        double fraction = probabilities[index].doubleValue;
+        NSString *percentage = [NSString stringWithFormat:@"%.0f%%", fraction * 100];
+        OBPlaceText(self, percentage, x, 49, column, [NSFont monospacedDigitSystemFontOfSize:23 weight:NSFontWeightBold],
+                    OBColor(0xF4F7FC), 1);
+        CGFloat segment = MIN(NSWidth(bar.bounds) - offset, NSWidth(bar.bounds) * fraction);
+        if (segment > 0) {
+            OverlaySection *fill = OBSection(bar, NSMakeRect(offset, 0, segment, 5), colors[index], nil);
+            fill.layer.cornerRadius = 0;
+            offset += segment;
+        }
+    }
     return self;
 }
 
-- (void)drawString:(NSString *)string in:(NSRect)rect font:(NSFont *)font color:(NSColor *)color alignment:(NSTextAlignment)alignment {
-    NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
-    style.alignment = alignment;
-    style.lineBreakMode = NSLineBreakByTruncatingTail;
-    [string drawInRect:rect withAttributes:@{NSFontAttributeName: font, NSForegroundColorAttributeName: color,
-                                               NSParagraphStyleAttributeName: style}];
-}
-
-- (void)drawRect:(NSRect)dirtyRect {
-    [super drawRect:dirtyRect];
-    NSRect bounds = NSInsetRect(self.bounds, 1, 1);
-    NSColor *surface = [NSColor colorWithCalibratedRed:0.055 green:0.061 blue:0.083 alpha:0.98];
-    NSColor *violet = [NSColor colorWithCalibratedRed:0.61 green:0.25 blue:0.88 alpha:0.95];
-    NSColor *gold = [NSColor colorWithCalibratedRed:0.88 green:0.66 blue:0.27 alpha:1.0];
-    NSColor *muted = [NSColor colorWithCalibratedRed:0.66 green:0.69 blue:0.77 alpha:1.0];
-    NSBezierPath *panel = [NSBezierPath bezierPathWithRoundedRect:bounds xRadius:7 yRadius:7];
-    [surface setFill]; [panel fill];
-    [violet setStroke]; panel.lineWidth = 1.25; [panel stroke];
-    [gold setFill]; [[NSBezierPath bezierPathWithRect:NSMakeRect(NSMinX(bounds), NSMaxY(bounds) - 3, NSWidth(bounds), 3)] fill];
-
-    [self drawString:self.title.uppercaseString in:NSMakeRect(12, NSMaxY(bounds) - 27, 190, 15)
-                font:[NSFont systemFontOfSize:10 weight:NSFontWeightBold] color:NSColor.whiteColor alignment:NSTextAlignmentLeft];
-    NSString *tag = self.baseline ? @"部分机制" : self.ready ? self.stage.uppercaseString : @"等待数据";
-    [self drawString:tag in:NSMakeRect(NSMaxX(bounds) - 132, NSMaxY(bounds) - 27, 120, 15)
-                font:[NSFont monospacedSystemFontOfSize:9 weight:NSFontWeightBold] color:self.baseline ? gold : violet alignment:NSTextAlignmentRight];
-    [[NSColor colorWithCalibratedRed:0.20 green:0.22 blue:0.29 alpha:1] setFill];
-    [[NSBezierPath bezierPathWithRect:NSMakeRect(NSMinX(bounds) + 1, NSMaxY(bounds) - 35, NSWidth(bounds) - 2, 1)] fill];
-
-    if (!self.ready) {
-        [self drawString:self.detail ?: @"等待本地战斗数据" in:NSMakeRect(14, 17, NSWidth(bounds) - 28, 38)
-                    font:[NSFont systemFontOfSize:11 weight:NSFontWeightMedium] color:muted alignment:NSTextAlignmentCenter];
-        return;
-    }
-    NSArray<NSString *> *labels = @[@"胜", @"平", @"负"];
-    NSArray<NSNumber *> *values = @[self.win ?: @0, self.tie ?: @0, self.loss ?: @0];
-    NSArray<NSColor *> *colors = @[[NSColor colorWithCalibratedRed:0.53 green:0.92 blue:0.48 alpha:1],
-                                   [NSColor colorWithCalibratedRed:0.79 green:0.74 blue:0.95 alpha:1],
-                                   [NSColor colorWithCalibratedRed:1.0 green:0.52 blue:0.50 alpha:1]];
-    CGFloat width = NSWidth(bounds) / 3.0;
-    for (NSUInteger index = 0; index < labels.count; index++) {
-        CGFloat x = NSMinX(bounds) + width * index;
-        if (index) {
-            [[NSColor colorWithCalibratedRed:0.20 green:0.22 blue:0.29 alpha:1] setFill];
-            [[NSBezierPath bezierPathWithRect:NSMakeRect(x, 11, 1, NSHeight(bounds) - 47)] fill];
-        }
-        [self drawString:labels[index] in:NSMakeRect(x + 4, 57, width - 8, 14)
-                    font:[NSFont systemFontOfSize:10 weight:NSFontWeightBold] color:colors[index] alignment:NSTextAlignmentCenter];
-        [self drawString:OBPercentage(values[index]) in:NSMakeRect(x + 4, 22, width - 8, 31)
-                    font:[NSFont monospacedSystemFontOfSize:24 weight:NSFontWeightBold] color:NSColor.whiteColor alignment:NSTextAlignmentCenter];
-    }
-}
 @end
 
-@interface OverlayContentView : NSView
-@property(nonatomic, strong) NSTextField *titleLabel;
-@property(nonatomic, strong) NSTextField *subtitleLabel;
-@property(nonatomic, strong) NSTextField *resourcesLabel;
-@property(nonatomic, strong) CombatOddsView *oddsView;
-@property(nonatomic, strong) NSTextView *textView;
+@interface OverlayContentView : OverlaySection
+@property(nonatomic) CGFloat preferredHeight;
+@property(nonatomic, copy) NSDictionary *presentation;
+- (void)renderFeed:(NSDictionary *)feed;
 @end
 
 @implementation OverlayContentView
@@ -114,252 +159,243 @@ static NSString *OBNumberRange(NSArray *values) {
     self = [super initWithFrame:frame];
     if (!self) return nil;
     self.wantsLayer = YES;
-    self.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.028 green:0.031 blue:0.047 alpha:0.95].CGColor;
-    self.layer.borderColor = [NSColor colorWithCalibratedRed:0.44 green:0.17 blue:0.65 alpha:0.92].CGColor;
-    self.layer.borderWidth = 1.0;
-    self.layer.cornerRadius = 8.0;
-
-    _titleLabel = [NSTextField labelWithString:@"酒馆战棋助手"];
-    _titleLabel.font = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightBold];
-    _titleLabel.textColor = NSColor.whiteColor;
-    _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    [self addSubview:_titleLabel];
-
-    _subtitleLabel = [NSTextField labelWithString:@"正在读取本地炉石日志…"];
-    _subtitleLabel.font = [NSFont systemFontOfSize:10 weight:NSFontWeightRegular];
-    _subtitleLabel.textColor = [NSColor colorWithWhite:0.72 alpha:1];
-    _subtitleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-    _subtitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    [self addSubview:_subtitleLabel];
-
-    _resourcesLabel = [NSTextField labelWithString:@"酒馆 —  ·  金币 —  ·  生命 —  ·  护甲 —"];
-    _resourcesLabel.font = [NSFont monospacedSystemFontOfSize:10 weight:NSFontWeightBold];
-    _resourcesLabel.textColor = [NSColor colorWithCalibratedRed:0.88 green:0.66 blue:0.27 alpha:1.0];
-    _resourcesLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    [self addSubview:_resourcesLabel];
-
-    _oddsView = [[CombatOddsView alloc] initWithFrame:NSZeroRect];
-    _oddsView.translatesAutoresizingMaskIntoConstraints = NO;
-    [self addSubview:_oddsView];
-
-    _textView = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, NSWidth(frame) - 20, 1)];
-    _textView.verticallyResizable = YES;
-    _textView.horizontallyResizable = NO;
-    _textView.autoresizingMask = NSViewWidthSizable;
-    _textView.maxSize = NSMakeSize(CGFLOAT_MAX, CGFLOAT_MAX);
-    _textView.textContainer.containerSize = NSMakeSize(NSWidth(frame) - 20, CGFLOAT_MAX);
-    _textView.textContainer.widthTracksTextView = YES;
-    _textView.editable = NO;
-    _textView.selectable = NO;
-    _textView.drawsBackground = NO;
-    _textView.textContainerInset = NSMakeSize(5, 5);
-    _textView.textContainer.lineFragmentPadding = 0;
-
-    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
-    scroll.documentView = _textView;
-    scroll.hasVerticalScroller = YES;
-    scroll.drawsBackground = NO;
-    scroll.borderType = NSNoBorder;
-    scroll.translatesAutoresizingMaskIntoConstraints = NO;
-    [self addSubview:scroll];
-
-    [NSLayoutConstraint activateConstraints:@[
-        [_titleLabel.topAnchor constraintEqualToAnchor:self.topAnchor constant:10],
-        [_titleLabel.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:12],
-        [_titleLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.trailingAnchor constant:-12],
-        [_subtitleLabel.topAnchor constraintEqualToAnchor:_titleLabel.bottomAnchor constant:2],
-        [_subtitleLabel.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:12],
-        [_subtitleLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.trailingAnchor constant:-12],
-        [_resourcesLabel.topAnchor constraintEqualToAnchor:_subtitleLabel.bottomAnchor constant:8],
-        [_resourcesLabel.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:12],
-        [_resourcesLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.trailingAnchor constant:-12],
-        [_oddsView.topAnchor constraintEqualToAnchor:_resourcesLabel.bottomAnchor constant:8],
-        [_oddsView.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:10],
-        [_oddsView.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-10],
-        [_oddsView.heightAnchor constraintEqualToConstant:108],
-        [scroll.topAnchor constraintEqualToAnchor:_oddsView.bottomAnchor constant:6],
-        [scroll.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:10],
-        [scroll.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-10],
-        [scroll.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-9]
-    ]];
-    [self renderWaiting];
+    self.layer.backgroundColor = OBColor(0x101721).CGColor;
+    self.layer.borderColor = OBColor(0x364454).CGColor;
+    self.layer.borderWidth = 1;
+    self.layer.cornerRadius = 12;
+    [self renderFeed:@{@"status": @"正在读取炉石日志…"}];
     return self;
 }
 
-- (void)append:(NSString *)line font:(NSFont *)font color:(NSColor *)color to:(NSMutableAttributedString *)content {
-    NSDictionary *attributes = @{NSFontAttributeName: font, NSForegroundColorAttributeName: color};
-    [content appendAttributedString:[[NSAttributedString alloc] initWithString:[line stringByAppendingString:@"\n"] attributes:attributes]];
+- (NSDictionary *)presentationForFeed:(NSDictionary *)feed {
+    NSString *phase = OBText(feed[@"phase"]);
+    BOOL combat = [phase isEqualToString:@"combat"];
+    BOOL recruit = [phase isEqualToString:@"recruit"];
+    BOOL demo = [OBNumber(feed[@"demo"]) boolValue];
+    NSString *prefix = demo ? @"演示 · " : @"";
+    NSString *stage = combat ? @"战斗" : recruit ? @"招募" : @"";
+    NSNumber *round = OBNumber(feed[@"round"]);
+    NSString *subtitle = stage.length && round.integerValue > 0 ?
+        [NSString stringWithFormat:@"%@%@ · 第 %@ 回合", prefix, stage, round] :
+        stage.length ? [prefix stringByAppendingString:stage] : demo ? @"演示" : @"";
+    NSMutableArray *resources = [NSMutableArray array];
+    for (NSString *key in (combat ? @[@"tier", @"health", @"armor"] : @[@"tier", @"gold", @"health", @"armor"])) {
+        if ((recruit || combat) && OBNumber(feed[key])) [resources addObject:@[key, feed[key]]];
+    }
+    NSMutableDictionary *view = [@{@"phase": phase, @"subtitle": subtitle, @"resources": resources} mutableCopy];
+    NSString *issue = OBText(feed[@"tracking_issue"]);
+    if (issue.length) {
+        view[@"resources"] = @[];
+        view[@"status"] = issue;
+        view[@"warning"] = @YES;
+        return view;
+    }
+    if (!recruit && !combat) {
+        NSString *status = OBText(feed[@"status"]);
+        view[@"status"] = [status hasPrefix:@"已连接"] ? @"等待进入酒馆战棋" :
+                           status.length ? status : @"等待炉石日志";
+        return view;
+    }
+
+    if (combat) {
+        NSDictionary *odds = OBDictionary(feed[@"odds"]);
+        NSString *state = OBText(odds[@"state"]);
+        NSNumber *win = OBNumber(odds[@"win"]), *tie = OBNumber(odds[@"tie"]), *loss = OBNumber(odds[@"loss"]);
+        if ([state isEqualToString:@"ready"] && win && tie && loss) {
+            view[@"probabilities"] = @[win, tie, loss];
+            view[@"partial"] = @([OBNumber(odds[@"baseline"]) boolValue]);
+        } else {
+            view[@"status"] = [state isEqualToString:@"calculating"] ? @"正在估算战斗结果…" :
+                              [state isEqualToString:@"unavailable"] ? @"本轮暂无可靠估算" : @"等待读取双方场面";
+        }
+        return view;
+    }
+
+    NSDictionary *advisor = OBDictionary(feed[@"advisor"]);
+    NSString *goal = OBText(advisor[@"goal"]);
+    NSArray *plans = OBArray(advisor[@"plans"]);
+    NSDictionary *main = OBDictionary(plans.firstObject);
+    NSArray *steps = OBArray(main[@"steps"]);
+    NSString *action = OBText(steps.firstObject);
+    NSString *notice = OBText(advisor[@"notice"]);
+    NSString *evidence = OBText(advisor[@"evidence"]);
+    if (evidence.length) view[@"evidence"] = evidence;
+    NSArray *heroStats = OBArray(advisor[@"hero_stats"]);
+    if (heroStats.count) view[@"heroes"] = heroStats;
+    if (action.length) {
+        view[@"action"] = action;
+        view[@"reason"] = OBText(main[@"reason"]);
+        if (steps.count > 1) view[@"followup"] = [[steps subarrayWithRange:NSMakeRange(1, steps.count - 1)] componentsJoinedByString:@" → "];
+        for (NSUInteger i = 1; i < plans.count; i++) {
+            NSDictionary *proposal = OBDictionary(plans[i]);
+            NSString *alt = OBText(OBArray(proposal[@"steps"]).firstObject);
+            if (alt.length && ![alt isEqualToString:action]) {
+                view[@"alternative"] = alt;
+                break;
+            }
+        }
+    } else if ([goal isEqualToString:@"日志已暂停"]) {
+        view[@"status"] = @"日志已暂停，请重启炉石";
+    } else if ([goal isEqualToString:@"特殊酒馆"]) {
+        view[@"status"] = @"特殊酒馆 · 暂无普通金币建议";
+    } else if ([goal isEqualToString:@"读取局面"]) {
+        view[@"status"] = @"等待读取金币和商店";
+    } else if ([goal isEqualToString:@"选择英雄"]) {
+        view[@"status"] = @"选择英雄 · 当前样本不足";
+    } else if ([goal isEqualToString:@"选择牌/效果"]) {
+        view[@"status"] = [NSString stringWithFormat:@"%@ · 暂无推荐", goal];
+    } else {
+        view[@"status"] = [notice containsString:@"商店来源尚未确认"] ? @"等待读取商店" : @"当前暂无操作建议";
+    }
+    if ([goal hasPrefix:@"保血"]) view[@"priority"] = @"保血优先";
+
+    NSDictionary *direction = OBDictionary(OBArray(advisor[@"directions"]).firstObject);
+    if (OBText(direction[@"title"]).length) {
+        view[@"direction"] = OBText(direction[@"title"]);
+        if ([OBNumber(direction[@"sample"]) integerValue] > 0) {
+            view[@"guideAdvice"] = OBText(direction[@"advice"]);
+            view[@"routeSample"] = [NSString stringWithFormat:@"终局样本 %@ 条", direction[@"sample"]];
+        }
+        NSString *needed = OBText(direction[@"needed"]), *available = OBText(direction[@"available"]);
+        if (needed.length) view[@"target"] = [@"后续找  " stringByAppendingString:needed];
+        else if (available.length) view[@"target"] = [@"商店可拿  " stringByAppendingString:available];
+        else if (direction[@"needed"]) view[@"target"] = @"核心已到手";
+    }
+    NSDictionary *position = OBDictionary(feed[@"positioning"]);
+    NSArray *order = OBArray(position[@"order"]);
+    if (order.count) view[@"position"] = order;
+    return view;
 }
 
-- (NSString *)minionLine:(NSDictionary *)minion {
-    NSString *name = OBString(minion[@"name"]);
-    NSString *attack = OBString(minion[@"attack"]);
-    NSString *health = OBString(minion[@"health"]);
-    NSArray *keywords = [minion[@"keywords"] isKindOfClass:[NSArray class]] ? minion[@"keywords"] : @[];
-    NSString *suffix = keywords.count ? [NSString stringWithFormat:@"  [%@]", [keywords componentsJoinedByString:@", "]] : @"";
-    return [NSString stringWithFormat:@"◈  %@\n     %@ 攻击  ·  %@ 生命%@", name, attack, health, suffix];
-}
-
-- (void)renderWaiting {
-    self.subtitleLabel.stringValue = @"正在启动酒馆战棋助手…";
-    self.resourcesLabel.stringValue = @"酒馆 —  ·  金币 —  ·  生命 —  ·  护甲 —";
-    self.oddsView.ready = NO;
-    self.oddsView.baseline = NO;
-    self.oddsView.title = @"战斗胜率";
-    self.oddsView.detail = @"等待本地炉石日志提供双方场面";
-    self.oddsView.stage = @"本地模拟";
-    [self.oddsView setNeedsDisplay:YES];
-    NSMutableAttributedString *content = [NSMutableAttributedString new];
-    [self append:@"本地对局浮窗" font:[NSFont systemFontOfSize:11 weight:NSFontWeightBold] color:[NSColor colorWithCalibratedRed:0.77 green:0.62 blue:1 alpha:1] to:content];
-    [self append:@"从本地 Power.log 读取已公开的对局信息。" font:[NSFont systemFontOfSize:11] color:NSColor.lightGrayColor to:content];
-    [self.textView.textStorage setAttributedString:content];
+- (CGFloat)renderAction:(NSDictionary *)view atY:(CGFloat)y width:(CGFloat)width {
+    NSString *action = OBText(view[@"action"]);
+    if (!action.length) {
+        return OBPlaceText(self, OBText(view[@"status"]), OBPadding, y, width,
+                           [NSFont systemFontOfSize:13 weight:NSFontWeightMedium],
+                           OBColor([view[@"warning"] boolValue] ? 0xFFD28D : 0xB9C6D5), 2);
+    }
+    OverlaySection *box = OBSection(self, NSMakeRect(OBPadding, y, width, 1), OBColor(0x23251F), OBColor(0x635133));
+    CGFloat inner = width - 24;
+    CGFloat row = OBPlaceText(box, @"下一步", 12, 10, 95, [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold],
+                              OBColor(0xEFD099), 1);
+    NSString *priority = OBText(view[@"priority"]);
+    if (priority.length) {
+        NSTextField *label = OBLabel(priority, [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold], OBColor(0xFFB6A7));
+        label.alignment = NSTextAlignmentRight;
+        label.frame = NSMakeRect(width - 102, 10, 90, 17);
+        [box addSubview:label];
+    }
+    row = OBPlaceText(box, action, 12, row + 2, inner, [NSFont systemFontOfSize:22 weight:NSFontWeightBold],
+                      OBColor(0xFFF1CF), 2);
+    for (NSString *key in @[@"reason", @"followup"]) {
+        NSString *value = OBText(view[key]);
+        if (!value.length) continue;
+        BOOL followup = [key isEqualToString:@"followup"];
+        if (followup) value = [@"然后  " stringByAppendingString:value];
+        row = OBPlaceText(box, value, 12, row + (followup ? 6 : 3), inner,
+                          [NSFont systemFontOfSize:12 weight:followup ? NSFontWeightMedium : NSFontWeightRegular],
+                          OBColor(followup ? 0xF0DAC0 : 0xD7D3C6), 2);
+    }
+    [box setFrameSize:NSMakeSize(width, row + 11)];
+    y += NSHeight(box.frame);
+    NSString *alternative = OBText(view[@"alternative"]);
+    if (alternative.length) {
+        y = OBPlaceText(self, [@"备选  " stringByAppendingString:alternative], OBPadding, y + 9, width,
+                        [NSFont systemFontOfSize:12 weight:NSFontWeightMedium], OBColor(0xBAC9DA), 2);
+    }
+    return y;
 }
 
 - (void)renderFeed:(NSDictionary *)feed {
-    NSString *phase = feed[@"phase"];
-    NSString *prefix = [feed[@"demo"] boolValue] ? @"演示模式 · " : @"";
-    if ([phase isEqualToString:@"recruit"] || [phase isEqualToString:@"combat"]) {
-        NSString *name = [phase isEqualToString:@"recruit"] ? @"招募阶段" : @"战斗阶段";
-        self.subtitleLabel.stringValue = [NSString stringWithFormat:@"%@第 %@ 回合 · %@", prefix, OBString(feed[@"round"]), name];
+    NSDictionary *view = [self presentationForFeed:feed];
+    if ([view isEqualToDictionary:self.presentation]) return;
+    self.presentation = view;
+    self.subviews = @[];
+    CGFloat width = NSWidth(self.bounds) - 2 * OBPadding;
+    CGFloat y = 11;
+    OBPlaceText(self, @"酒馆战棋助手", OBPadding, y, 130, [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold],
+                OBColor(0xEDF1F7), 1);
+    NSTextField *subtitle = OBLabel(OBText(view[@"subtitle"]), [NSFont systemFontOfSize:11 weight:NSFontWeightMedium], OBColor(0xA6B9CC));
+    subtitle.alignment = NSTextAlignmentRight;
+    subtitle.frame = NSMakeRect(OBPadding + 132, y, width - 132, 18);
+    [self addSubview:subtitle];
+    y += 24;
+
+    NSArray *resources = view[@"resources"];
+    if (resources.count) {
+        NSDictionary *names = @{@"tier": @"酒馆", @"gold": @"金币", @"health": @"生命", @"armor": @"护甲"};
+        OverlaySection *row = OBSection(self, NSMakeRect(OBPadding, y, width, 31), OBColor(0x1B2532), nil);
+        CGFloat column = width / resources.count;
+        for (NSUInteger i = 0; i < resources.count; i++) {
+            NSArray *resource = resources[i];
+            NSString *key = resource[0];
+            NSString *value = [key isEqualToString:@"tier"] ? [NSString stringWithFormat:@"%@ 本", resource[1]] : [resource[1] stringValue];
+            NSColor *valueColor = [key isEqualToString:@"gold"] ? OBColor(0xFFD390) : OBColor(0xE5ECF8);
+            NSMutableAttributedString *text = [[NSMutableAttributedString alloc] initWithString:[names[key] stringByAppendingString:@" "] attributes:@{
+                NSFontAttributeName: [NSFont systemFontOfSize:10 weight:NSFontWeightMedium], NSForegroundColorAttributeName: OBColor(0xAAB8CA)}];
+            [text appendAttributedString:[[NSAttributedString alloc] initWithString:value attributes:@{
+                NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:15 weight:NSFontWeightSemibold], NSForegroundColorAttributeName: valueColor}]];
+            NSTextField *label = OBLabel(@"", [NSFont systemFontOfSize:12], valueColor);
+            label.attributedStringValue = text;
+            label.alignment = NSTextAlignmentCenter;
+            label.frame = NSMakeRect(column * i + 2, 6, column - 4, 20);
+            [row addSubview:label];
+        }
+        y += 41;
+    }
+
+    NSArray *probabilities = view[@"probabilities"];
+    if (probabilities.count) {
+        [self addSubview:[[CombatOddsView alloc] initWithFrame:NSMakeRect(OBPadding, y, width, 106)
+                                               probabilities:probabilities partial:[view[@"partial"] boolValue]]];
+        y += 106;
     } else {
-        self.subtitleLabel.stringValue = [prefix stringByAppendingString:OBString(feed[@"status"])];
+        y = [self renderAction:view atY:y width:width];
     }
-    NSMutableAttributedString *content = [NSMutableAttributedString new];
-    NSFont *heading = [NSFont systemFontOfSize:13 weight:NSFontWeightBold];
-    NSFont *body = [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular];
-    NSFont *detail = [NSFont systemFontOfSize:10 weight:NSFontWeightRegular];
-    NSColor *primary = NSColor.whiteColor;
-    NSColor *secondary = [NSColor colorWithWhite:0.76 alpha:1];
-    NSColor *warning = [NSColor colorWithCalibratedRed:1.0 green:0.80 blue:0.43 alpha:1];
 
-    NSDictionary *odds = [feed[@"odds"] isKindOfClass:[NSDictionary class]] ? feed[@"odds"] : @{};
-    self.resourcesLabel.stringValue = [NSString stringWithFormat:@"酒馆 %@ 本  ·  金币 %@  ·  生命 %@  ·  护甲 %@", OBString(feed[@"tier"]), OBString(feed[@"gold"]), OBString(feed[@"health"]), OBString(feed[@"armor"])];
-    BOOL ready = [odds[@"state"] isEqualToString:@"ready"];
-    self.oddsView.ready = ready;
-    self.oddsView.baseline = [odds[@"baseline"] boolValue];
-    self.oddsView.title = ready ? @"战斗胜率估算" : OBString(odds[@"title"]);
-    self.oddsView.detail = OBString(odds[@"detail"]);
-    self.oddsView.stage = ready ? ([odds[@"stage"] isEqualToString:@"quick"] ? @"快速估算" : @"细化结果") : @"本地模拟";
-    self.oddsView.win = ready ? odds[@"win"] : nil;
-    self.oddsView.tie = ready ? odds[@"tie"] : nil;
-    self.oddsView.loss = ready ? odds[@"loss"] : nil;
-    [self.oddsView setNeedsDisplay:YES];
-
-    NSDictionary *advisor = [feed[@"advisor"] isKindOfClass:[NSDictionary class]] ? feed[@"advisor"] : @{};
-    if (advisor.count) {
-        [self append:[NSString stringWithFormat:@"战术建议 · %@", OBString(advisor[@"goal"])]
-                 font:heading color:primary to:content];
-        NSArray *plans = advisor[@"plans"];
-        for (NSUInteger index = 0; index < MIN((NSUInteger)3, plans.count); index++) {
-            NSDictionary *proposal = plans[index];
-            NSArray *steps = proposal[@"steps"];
-            if (!steps.count) continue;
-            NSString *title = [NSString stringWithFormat:@"%@ · %@", index == 0 ? @"下一步" : @"备选", steps[0]];
-            [self append:title font:[NSFont systemFontOfSize:index == 0 ? 12 : 10 weight:NSFontWeightSemibold]
-                     color:index == 0 ? warning : primary to:content];
-            if (steps.count > 1) {
-                NSArray *continuation = [steps subarrayWithRange:NSMakeRange(1, steps.count - 1)];
-                [self append:[@"后续 · " stringByAppendingString:[continuation componentsJoinedByString:@" → "]]
-                         font:detail color:secondary to:content];
-            }
-            if ([proposal[@"reason"] length]) [self append:proposal[@"reason"] font:detail color:secondary to:content];
+    NSArray *heroes = OBArray(view[@"heroes"]);
+    NSString *evidence = OBText(view[@"evidence"]);
+    if (evidence.length) {
+        y = OBPlaceText(self, evidence, OBPadding, y + 8, width, [NSFont systemFontOfSize:11 weight:NSFontWeightMedium],
+                        OBColor(0xA9BDD1), 2);
+    }
+    for (NSUInteger index = 0; index < MIN(heroes.count, (NSUInteger)5); index++) {
+        NSDictionary *hero = OBDictionary(heroes[index]);
+        y = OBPlaceText(self, OBText(hero[@"name"]), OBPadding, y + 6, width,
+                        [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold], OBColor(0xE7EDF7), 1);
+        y = OBPlaceText(self, OBText(hero[@"text"]), OBPadding, y, width, [NSFont systemFontOfSize:11],
+                        OBColor(0xBDDFE8), 2);
+    }
+    for (NSString *key in @[@"direction", @"position"]) {
+        if (!view[key]) continue;
+        BOOL direction = [key isEqualToString:@"direction"];
+        NSString *label = direction ? @"阵容方向" : @"站位 · 从左到右";
+        OverlaySection *box = OBSection(self, NSMakeRect(OBPadding, y + 10, width, 1), OBColor(0x19232F), OBColor(0x2D3D4F));
+        CGFloat inner = width - 24;
+        CGFloat row = OBPlaceText(box, label, 12, 9, inner, [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold],
+                                  OBColor(0xA9BDD1), 1);
+        row = direction ? OBPlaceText(box, view[key], 12, row + 1, inner,
+                                      [NSFont systemFontOfSize:14 weight:NSFontWeightSemibold], OBColor(0xE7EDF7), 2)
+                        : OBPlaceOrder(box, view[key], row + 1, inner);
+        if (direction && OBText(view[@"guideAdvice"]).length) {
+            row = OBPlaceText(box, view[@"guideAdvice"], 12, row + 3, inner, [NSFont systemFontOfSize:11],
+                              OBColor(0xBDCFDF), 2);
         }
-        NSArray *options = advisor[@"options"];
-        if (options.count) {
-            [self append:[@"候选 · " stringByAppendingString:[options componentsJoinedByString:@"、"]]
-                     font:detail color:secondary to:content];
+        if (direction && OBText(view[@"routeSample"]).length) {
+            row = OBPlaceText(box, view[@"routeSample"], 12, row + 2, inner, [NSFont systemFontOfSize:10],
+                              OBColor(0xA9BDD1), 1);
         }
-        NSArray *directions = advisor[@"directions"];
-        if (directions.count) {
-            [self append:@"" font:detail color:secondary to:content];
-            [self append:@"运营方向" font:heading color:primary to:content];
-            for (NSDictionary *direction in directions) {
-                [self append:OBString(direction[@"title"]) font:detail color:warning to:content];
-                for (NSString *key in @[@"cards", @"advice", @"stats"]) {
-                    if ([direction[key] length]) [self append:direction[key] font:detail color:secondary to:content];
-                }
-            }
+        NSString *target = OBText(view[@"target"]);
+        if (direction && target.length) {
+            row = OBPlaceText(box, target, 12, row + 2, inner, [NSFont systemFontOfSize:12 weight:NSFontWeightMedium],
+                              OBColor(0xBDDFE8), 2);
         }
-        if ([advisor[@"meta_status"] length]) [self append:advisor[@"meta_status"] font:detail color:secondary to:content];
-        if ([advisor[@"notice"] length]) [self append:advisor[@"notice"] font:detail color:secondary to:content];
-        [self append:@"" font:detail color:secondary to:content];
+        [box setFrameSize:NSMakeSize(width, row + 9)];
+        y = NSMaxY(box.frame);
     }
-
-    NSDictionary *position = [feed[@"positioning"] isKindOfClass:[NSDictionary class]] ? feed[@"positioning"] : @{};
-    NSArray *order = position[@"order"];
-    if (order.count) {
-        [self append:@"站位参考 · 从左到右" font:heading color:primary to:content];
-        [self append:[order componentsJoinedByString:@" → "] font:detail color:warning to:content];
-        [self append:OBString(position[@"reason"]) font:detail color:secondary to:content];
-        [self append:@"" font:detail color:secondary to:content];
-    }
-
-    if (ready) {
-        NSString *fidelity = self.oddsView.baseline ? @"模拟覆盖 · 部分机制" : @"模拟覆盖 · 已支持的场面规则";
-        [self append:fidelity font:[NSFont systemFontOfSize:10 weight:NSFontWeightBold] color:self.oddsView.baseline ? warning : [NSColor colorWithCalibratedRed:0.53 green:0.92 blue:0.48 alpha:1] to:content];
-        [self append:[odds[@"stage"] isEqualToString:@"quick"] ? @"快速估算，正在增加样本" : @"已完成本地模拟" font:detail color:secondary to:content];
-        if ([odds[@"baseline"] boolValue]) {
-            [self append:@"以下效果未计入模拟。" font:detail color:warning to:content];
-            NSArray *blockers = [odds[@"blockers"] isKindOfClass:[NSArray class]] ? odds[@"blockers"] : @[];
-            for (NSUInteger index = 0; index < MIN((NSUInteger)2, blockers.count); index++) [self append:[@"• " stringByAppendingString:OBString(blockers[index])] font:detail color:warning to:content];
-            if (blockers.count > 2) [self append:[NSString stringWithFormat:@"• 另有 %lu 项效果", (unsigned long)(blockers.count - 2)] font:detail color:warning to:content];
-        }
-        NSArray *interval = [odds[@"interval"] isKindOfClass:[NSArray class]] ? odds[@"interval"] : @[];
-        if (interval.count == 2) [self append:[NSString stringWithFormat:@"场面可信度 %@ · 95%% 胜率区间 %@–%@", OBString(odds[@"confidence"]), OBPercentage(interval[0]), OBPercentage(interval[1])] font:detail color:secondary to:content];
-        if (odds[@"first_attacker"]) [self append:OBString(odds[@"first_attacker"]) font:detail color:secondary to:content];
-        if (odds[@"dealt"] && odds[@"dealt"] != [NSNull null]) [self append:[NSString stringWithFormat:@"获胜时造成伤害：%@", OBNumberRange(odds[@"dealt"])] font:detail color:secondary to:content];
-        if (odds[@"received"] && odds[@"received"] != [NSNull null]) [self append:[NSString stringWithFormat:@"落败时承受伤害：%@", OBNumberRange(odds[@"received"])] font:detail color:secondary to:content];
-        NSArray *scenario = [odds[@"scenario"] isKindOfClass:[NSArray class]] ? odds[@"scenario"] : @[];
-        if (scenario.count == 2) {
-            [self append:[NSString stringWithFormat:@"对手场面变化时的估算范围：%@–%@", OBPercentage(scenario[0]), OBPercentage(scenario[1])] font:detail color:warning to:content];
-            [self append:OBString(odds[@"scenario_detail"]) font:detail color:secondary to:content];
-        }
-    } else {
-        BOOL unavailable = [odds[@"state"] isEqualToString:@"unavailable"];
-        [self append:@"战斗模拟状态" font:[NSFont systemFontOfSize:10 weight:NSFontWeightBold] color:unavailable ? warning : secondary to:content];
-        [self append:OBString(odds[@"detail"]) font:detail color:unavailable ? warning : secondary to:content];
-        NSArray *blockers = [odds[@"blockers"] isKindOfClass:[NSArray class]] ? odds[@"blockers"] : @[];
-        for (NSString *blocker in blockers) [self append:[@"• " stringByAppendingString:blocker] font:detail color:warning to:content];
-    }
-    NSArray *modelled = [odds[@"modelled"] isKindOfClass:[NSArray class]] ? odds[@"modelled"] : @[];
-    if (modelled.count) {
-        [self append:@"已计入模拟" font:[NSFont systemFontOfSize:10 weight:NSFontWeightBold] color:secondary to:content];
-        for (NSString *effect in modelled) [self append:[@"• " stringByAppendingString:effect] font:detail color:secondary to:content];
-    }
-    NSArray *factors = [feed[@"combat_factors"] isKindOfClass:[NSArray class]] ? feed[@"combat_factors"] : @[];
-    if (factors.count) {
-        [self append:@"已观察到的战斗因素" font:[NSFont systemFontOfSize:10 weight:NSFontWeightBold] color:secondary to:content];
-        for (NSUInteger index = 0; index < MIN((NSUInteger)3, factors.count); index++) [self append:[@"• " stringByAppendingString:OBString(factors[index])] font:detail color:secondary to:content];
-    }
-
-    NSDictionary *opponent = [feed[@"opponent"] isKindOfClass:[NSDictionary class]] ? feed[@"opponent"] : @{};
-    [self append:@"" font:detail color:secondary to:content];
-    [self append:[NSString stringWithFormat:@"对手 · %@", OBString(opponent[@"name"])] font:heading color:primary to:content];
-    if (opponent[@"seen_round"] && opponent[@"seen_round"] != [NSNull null]) {
-        NSString *age = opponent[@"age"] && opponent[@"age"] != [NSNull null] ? [NSString stringWithFormat:@" · 距今 %@ 回合", OBString(opponent[@"age"])] : @"";
-        [self append:[NSString stringWithFormat:@"最近一次可见场面 · 第 %@ 回合%@", OBString(opponent[@"seen_round"]), age] font:detail color:warning to:content];
-    } else {
-        [self append:@"尚无对手场面记录。" font:detail color:warning to:content];
-    }
-    NSArray *threat = [opponent[@"threat"] isKindOfClass:[NSArray class]] ? opponent[@"threat"] : @[];
-    for (NSString *signal in threat) [self append:[@"• " stringByAppendingString:signal] font:detail color:warning to:content];
-
-    [self append:@"" font:detail color:secondary to:content];
-    [self append:@"本方场面" font:heading color:primary to:content];
-    NSArray *board = [feed[@"board"] isKindOfClass:[NSArray class]] ? feed[@"board"] : @[];
-    if (board.count == 0) [self append:@"尚未读取到本方随从。" font:detail color:secondary to:content];
-    for (NSDictionary *minion in board) [self append:[self minionLine:minion] font:body color:primary to:content];
-
-    if ([feed[@"phase"] isEqualToString:@"combat"]) {
-        [self append:@"" font:detail color:secondary to:content];
-        [self append:@"对手上次可见场面" font:heading color:primary to:content];
-        NSArray *enemy = [opponent[@"board"] isKindOfClass:[NSArray class]] ? opponent[@"board"] : @[];
-        for (NSDictionary *minion in enemy) [self append:[self minionLine:minion] font:body color:primary to:content];
-    }
-    [self append:@"" font:detail color:secondary to:content];
-    [self append:[NSString stringWithFormat:@"%@\n通过菜单栏「战棋」打开设置、隐藏浮窗或退出。", OBString(feed[@"status"])] font:detail color:secondary to:content];
-    [self.textView.textStorage setAttributedString:content];
+    self.preferredHeight = ceil(y + 13);
 }
+
 @end
 
 @interface AppDelegate : NSObject <NSApplicationDelegate, NSMenuDelegate>
@@ -370,6 +406,7 @@ static NSString *OBNumberRange(NSArray *values) {
 @property(nonatomic, strong) NSURL *stateURL;
 @property(nonatomic, strong) NSURL *dataDirectory;
 @property(nonatomic, strong) NSData *lastData;
+@property(nonatomic, copy) NSDictionary *lastFeed;
 @property(nonatomic, strong) NSStatusItem *statusItem;
 @property(nonatomic, strong) NSMenu *statusMenu;
 @property(nonatomic, strong) NSMenu *commandMenu;
@@ -426,6 +463,12 @@ static NSString *OBNumberRange(NSArray *values) {
     NSMenuItem *settings = [[NSMenuItem alloc] initWithTitle:@"设置…" action:@selector(showSettings:) keyEquivalent:@","];
     settings.target = self;
     [menu addItem:settings];
+    NSMenuItem *study = [[NSMenuItem alloc] initWithTitle:@"学习状态…" action:@selector(showLearning:) keyEquivalent:@""];
+    study.target = self;
+    [menu addItem:study];
+    NSMenuItem *source = [[NSMenuItem alloc] initWithTitle:@"打开当前推荐出处" action:@selector(openRecommendationSource:) keyEquivalent:@""];
+    source.target = self;
+    [menu addItem:source];
     NSMenuItem *reset = [[NSMenuItem alloc] initWithTitle:@"将浮窗移到屏幕右侧" action:@selector(resetOverlayPosition:) keyEquivalent:@""];
     reset.target = self;
     [menu addItem:reset];
@@ -463,6 +506,22 @@ static NSString *OBNumberRange(NSArray *values) {
     }
 }
 
+- (void)openRecommendationSource:(id)sender {
+    NSDictionary *advisor = OBDictionary(self.lastFeed[@"advisor"]);
+    NSString *source = OBText(advisor[@"evidence_url"]);
+    if (!source.length && [OBText(advisor[@"evidence"]) isEqualToString:@"公开批量对局校准"]) {
+        [self showLearning:sender];
+        return;
+    }
+    if (!source.length) source = OBText(OBDictionary(OBArray(advisor[@"directions"]).firstObject)[@"source_url"]);
+    NSURL *url = source.length ? [NSURL URLWithString:source] : nil;
+    if ([url.scheme isEqualToString:@"https"] && url.host.length) {
+        [NSWorkspace.sharedWorkspace openURL:url];
+    } else {
+        [self showLearning:sender];
+    }
+}
+
 - (void)applyAlwaysOnTop {
     self.panel.level = self.alwaysOnTop ? NSScreenSaverWindowLevel : NSFloatingWindowLevel;
     self.panel.floatingPanel = self.alwaysOnTop;
@@ -490,6 +549,52 @@ static NSString *OBNumberRange(NSArray *values) {
     NSRect frame = self.panel.frame;
     [self.panel setFrameOrigin:NSMakePoint(NSMaxX(screen) - frame.size.width - 16, NSMaxY(screen) - frame.size.height - 24)];
     [self.panel orderFrontRegardless];
+}
+
+- (void)fitPanelToContent {
+    NSRect frame = self.panel.frame;
+    CGFloat height = self.content.preferredHeight;
+    if (height == NSHeight(frame)) return;
+    NSScreen *screen = self.panel.screen ?: NSScreen.mainScreen;
+    CGFloat top = NSMaxY(frame);
+    if (screen) top = MIN(NSMaxY(screen.visibleFrame), MAX(top, NSMinY(screen.visibleFrame) + height));
+    frame.origin.y = top - height;
+    frame.size.height = height;
+    [self.panel setFrame:frame display:YES];
+}
+
+- (void)showLearning:(id)sender {
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"棋谱学习";
+    NSArray *reports = OBArray(self.lastFeed[@"learning"]);
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    NSDictionary *regions = @{@"cn": @"国服", @"na": @"美服", @"eu": @"欧服", @"ap": @"亚服",
+                              @"international": @"外服汇总", @"unknown": @"服务器未标记"};
+    for (NSDictionary *report in reports) {
+        NSString *mode = [report[@"mode"] isEqual:@"duos"] ? @"双打" : @"单排";
+        NSString *region = regions[OBText(report[@"region"])] ?: @"服务器未标记";
+        NSString *bracket = OBText(report[@"bracket"]);
+        if (bracket.length && ![bracket isEqualToString:@"all"]) {
+            region = [region stringByAppendingFormat:@" %@", bracket];
+        }
+        NSString *status = OBText(report[@"status"]);
+        NSString *summary = [status isEqualToString:@"validated"] ? @"留出对局验证通过" :
+                            [status isEqualToString:@"baseline"] ? @"沿用规则排序" : @"样本收集中";
+        [lines addObject:[NSString stringWithFormat:@"公开棋谱 · %@ · %@ · %@", report[@"ruleset"], region, mode]];
+        [lines addObject:[NSString stringWithFormat:@"%@ · %@ 局 · %@ 步可比较", summary,
+                          report[@"matches"], report[@"actions"] ?: @0]];
+        [lines addObject:[NSString stringWithFormat:@"可用独立对局 %@ / 至少 %@ 局",
+                          report[@"eligible_matches"] ?: @0, report[@"required"] ?: @1000]];
+        if (report[@"test_matches"]) {
+            [lines addObject:[NSString stringWithFormat:@"训练 %@ 局 · 留出 %@ 局 · 复现 %@ 项",
+                              report[@"train_matches"], report[@"test_matches"], report[@"comparisons"]]];
+        }
+    }
+    alert.informativeText = lines.count ? [lines componentsJoinedByString:@"\n"] :
+        @"当前无通过验证的批量棋谱。逐步校准需要可比较的候选操作、完整名次和至少 1,000 局独立对局。";
+    [alert addButtonWithTitle:@"关闭"];
+    [NSApp activateIgnoringOtherApps:YES];
+    [alert runModal];
 }
 
 - (void)showSettings:(id)sender {
@@ -553,7 +658,7 @@ static NSString *OBNumberRange(NSArray *values) {
                                   : [self.dataDirectory URLByAppendingPathComponent:@"native_overlay_state.json"];
 
     NSRect screen = NSScreen.mainScreen.visibleFrame;
-    NSSize size = NSMakeSize(408, MIN(760, screen.size.height - 42));
+    NSSize size = NSMakeSize(OBPanelWidth, 70);
     NSPoint origin = NSMakePoint(NSMaxX(screen) - size.width - 16, NSMaxY(screen) - size.height - 24);
     self.panel = [[GameOverlayPanel alloc] initWithContentRect:NSMakeRect(origin.x, origin.y, size.width, size.height)
                                                       styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
@@ -565,15 +670,17 @@ static NSString *OBNumberRange(NSArray *values) {
     self.panel.titlebarAppearsTransparent = YES;
     self.content = [[OverlayContentView alloc] initWithFrame:NSMakeRect(0, 0, size.width, size.height)];
     self.panel.contentView = self.content;
+    [self fitPanelToContent];
     [self applyAlwaysOnTop];
     [self installMenus];
     [self.panel orderFrontRegardless];
 
     [self launchBackendForProject:project];
     __weak typeof(self) weakSelf = self;
-    self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *timer) {
+    self.pollTimer = [NSTimer timerWithTimeInterval:0.10 repeats:YES block:^(NSTimer *timer) {
         [weakSelf pollState];
     }];
+    [NSRunLoop.mainRunLoop addTimer:self.pollTimer forMode:NSRunLoopCommonModes];
 }
 
 - (void)launchBackendForProject:(NSURL *)project {
@@ -599,12 +706,14 @@ static NSString *OBNumberRange(NSArray *values) {
     self.backend.terminationHandler = ^(NSTask *task) {
         if (task.terminationStatus != 0) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                weakSelf.content.subtitleLabel.stringValue = @"日志读取器已退出，请重新打开助手。";
+                [weakSelf.content renderFeed:@{@"status": @"日志读取器已退出，请重新打开助手。"}];
+                [weakSelf fitPanelToContent];
             });
         }
     };
     if (![self.backend launchAndReturnError:&error]) {
-        self.content.subtitleLabel.stringValue = @"无法启动日志读取器。";
+        [self.content renderFeed:@{@"status": @"无法启动日志读取器。"}];
+        [self fitPanelToContent];
         NSLog(@"%@", error);
     }
 }
@@ -616,7 +725,9 @@ static NSString *OBNumberRange(NSArray *values) {
     id object = [NSJSONSerialization JSONObjectWithData:data options:0 error:&error];
     if (![object isKindOfClass:[NSDictionary class]]) return;
     self.lastData = data;
+    self.lastFeed = object;
     [self.content renderFeed:object];
+    [self fitPanelToContent];
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {

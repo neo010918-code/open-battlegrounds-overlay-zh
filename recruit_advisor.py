@@ -22,6 +22,9 @@ DIRECT_SPELLS = {
     "BGS_200t", "BGS_Treasures_000",
 }
 TRIPLE_REWARDS = {"TB_BaconShop_Triples_01", "BG27_Anomaly_101t", "BG27_Anomaly_755t"}
+ALLIANCE_FLAG = "BG31_880"
+KINDLE = "BG35_910"
+FRIENDLY_BOUNTY = "BG33_814"
 KNOWN_POWER_SHIELD = "TB_BaconShop_HP_010"
 KNOWN_DELAYED_GOLD = {"BG26_135", "BG26_135_G"}
 MAX_HAND = 10
@@ -85,9 +88,20 @@ def _material(card_id: str, cards: CardsDatabase, entity_id: str = "") -> Minion
 
 
 def _spell_effect(item: ObservedCard, cards: CardsDatabase, gem_size):
-    if item.card_id not in DIRECT_SPELLS:
+    if item.card_id not in DIRECT_SPELLS and item.card_id not in {ALLIANCE_FLAG, KINDLE}:
         return None
-    text = _card_text(item.card_id, cards)
+    text = " ".join(_card_text(item.card_id, cards).split())
+    if item.card_id == KINDLE:
+        if not re.fullmatch(r"Give a minion \+\d+/\+\d+\. \(Improved by each Elemental you played this turn!\)", text):
+            return None
+        params = dict(item.script_data)
+        attack, health = (params.get(f"TAG_SCRIPT_DATA_NUM_{tag}") for tag in (1, 2))
+        return ("buff", attack, health) if attack is not None and health is not None and attack > 0 and health > 0 else None
+    if item.card_id == ALLIANCE_FLAG:
+        branches = re.fullmatch(r"Choose One - Give a minion \+(\d+)/\+(\d+); or \+(\d+)/\+(\d+)\.", text)
+        if branches and (branches[1], branches[2]) == (branches[4], branches[3]):
+            return "choose_buff", int(branches[1]), int(branches[2])
+        return None
     gold = re.fullmatch(r"Gain (\d+) Gold\.", text)
     if gold:
         return "gold", int(gold[1]), 0
@@ -238,16 +252,25 @@ class RecruitSearch:
 
     def _cast(self, node: PlanState):
         for item in node.spells:
-            if not item.playable or item.cost is None or not 0 <= item.cost <= node.gold:
+            cost = 0 if item.cost is None and item.card_id in TRIPLE_REWARDS else item.cost
+            if not item.playable or cost is None or not 0 <= cost <= node.gold:
                 continue
             name = _name(item, self.cards)
             effect = _spell_effect(item, self.cards, self.live.blood_gem_size)
             after = replace(node, spells=_remove(node.spells, item), hand_size=node.hand_size - 1,
-                            gold=node.gold - item.cost)
+                            gold=node.gold - cost)
             if item.card_id in TRIPLE_REWARDS and node.hand_size > 0:
+                tier = dict(item.script_data).get("TAG_SCRIPT_DATA_NUM_1")
+                target = f"{tier} 本随从" if item.card_id == "TB_BaconShop_Triples_01" and tier and 1 <= tier <= 7 else "候选"
                 yield replace(after, bonus=node.bonus + (2.40 if not self.danger else 1.65), stopped=True,
-                              steps=node.steps + (Step("discover", item.entity_id, f"使用{name}，等候发现选项",
-                                                        "先查看发现候选，再评价具体卡牌。"),))
+                              steps=node.steps + (Step("discover", item.entity_id, f"使用{name}",
+                                                        f"打开{target}后，再按实际选项评估。"),))
+            elif (item.card_id == FRIENDLY_BOUNTY and cost == 0
+                  and _card_text(item.card_id, self.cards) == "Get a random minion of your most common type."
+                  and any(self.traits(minion.card_id)[0] for minion in node.board)):
+                yield replace(after, bonus=node.bonus + .9, stopped=True, steps=node.steps + (
+                    Step("spell", item.entity_id, f"使用{name}", "免费获得一个随机随从，拿到后再评估。"),
+                ))
             elif effect:
                 kind, first, second = effect
                 if kind == "gold":
@@ -257,13 +280,17 @@ class RecruitSearch:
                 else:
                     targets = sorted((minion for minion in node.board if _body(minion)),
                                      key=lambda minion: (self.traits(minion.card_id)[1], _body(minion)), reverse=True)
-                    for target in targets[:2]:
-                        buffed = replace(target, attack=target.attack + first, health=target.health + second,
-                                         max_health=target.max_health + second if target.max_health is not None else None)
-                        step = Step("spell", item.entity_id + ":" + target.entity_id,
-                                    f"对{_name(target, self.cards)}使用{name}", f"给指定随从 +{first}/+{second}。")
-                        yield replace(after, board=tuple(buffed if minion == target else minion for minion in node.board),
-                                      steps=node.steps + (step,))
+                    variants = ((first, second), (second, first)) if kind == "choose_buff" and first != second else ((first, second),)
+                    for attack, health in variants:
+                        for target in targets[:2]:
+                            buffed = replace(target, attack=target.attack + attack, health=target.health + health,
+                                             max_health=target.max_health + health if target.max_health is not None else None)
+                            amount = f"+{attack}/+{health}"
+                            branch = f"（选 {amount}）" if kind == "choose_buff" else ""
+                            step = Step("spell", f"{item.entity_id}:{target.entity_id}",
+                                        f"对{_name(target, self.cards)}使用{name}{branch}", f"给指定随从 {amount}。")
+                            yield replace(after, board=tuple(buffed if minion == target else minion for minion in node.board),
+                                          steps=node.steps + (step,))
 
     def _buy_spell(self, node: PlanState):
         if node.hand_size >= MAX_HAND:
@@ -271,7 +298,7 @@ class RecruitSearch:
         for card in node.shop_spells:
             effect = _spell_effect(card, self.cards, self.live.blood_gem_size)
             if (not card.playable or card.cost is None or not 0 <= card.cost <= node.gold
-                    or not effect or effect[0] != "buff" or not node.board):
+                    or not effect or effect[0] not in {"buff", "choose_buff"} or not node.board):
                 continue
             yield replace(node, gold=node.gold - card.cost, hand_size=node.hand_size + 1,
                           shop_spells=_remove(node.shop_spells, card), spells=node.spells + (replace(card, cost=0),),
@@ -297,20 +324,20 @@ class RecruitSearch:
         if self.level_cost is not None and node.gold >= self.level_cost and node.tier == self.live.tavern_tier and node.tier < 7:
             next_tier = node.tier + 1
             target = self.strategy.tier_target(node.board, node.hand, next_tier)
-            buy_after_level = self.buy_cost is not None and node.gold - self.level_cost >= self.buy_cost
+            remaining = node.gold - self.level_cost
+            buy_after_level = self.buy_cost is not None and remaining >= self.buy_cost
             stable = len(node.board) >= min(MAX_BOARD, node.tier + 1)
             # The cost of leveling is highest when it consumes the turn and leaves a weak board.
             tier_bonus = .25 if self.danger else 2.25 + .80 * stable + .40 * buy_after_level
             if not self.danger and target and (stable or buy_after_level):
                 tier_bonus += 1.60
-                reason = f"下一本开始能找{target}；先比过眼前能补的战力，再为核心打开卡池。"
+                reason = f"升本后能找{target}，本回合还剩 {remaining} 金币。"
             elif node.tier == 1 and self.live.round == 2 and node.board and not self.danger:
                 tier_bonus += 1.25
-                reason = "前期已有随从站场，这回合升二本可以尽早打开过渡池。"
+                reason = f"场上有 {len(node.board)} 个随从，升二本后还剩 {remaining} 金币。"
             else:
-                reason = ("用剩余金币打开更高卡池，先确认已经完成本回合补强。" if self.danger else
-                          "升本可扩大后续卡池，已按当前场面和升本后可用金币降权或加权。")
-            yield replace(node, tier=node.tier + 1, gold=node.gold - self.level_cost, bonus=node.bonus + tier_bonus,
+                reason = f"升本花 {self.level_cost} 金币，剩 {remaining} 金币，场上有 {len(node.board)} 个随从。"
+            yield replace(node, tier=next_tier, gold=remaining, bonus=node.bonus + tier_bonus,
                           steps=node.steps + (Step("level", "", f"升到{node.tier + 1}本",
                                                    reason),))
 
@@ -362,7 +389,7 @@ class RecruitSearch:
             yield from self._sell(node)
             yield from self._tavern(node)
 
-    def plans(self) -> list[dict]:
+    def _ranked_plans(self) -> list[tuple[float, PlanState]]:
         state = self.live
         start = PlanState(tuple(state.board_stats), tuple(state.hand_stats), tuple(state.hand_actions),
                           tuple(state.shop_stats), tuple(state.shop_spells),
@@ -391,15 +418,39 @@ class RecruitSearch:
                     if not candidate.stopped and score > siblings.get(key, (-float("inf"), start))[0]:
                         siblings[key] = score, candidate
             beam = [node for _, node in sorted(siblings.values(), key=lambda item: item[0], reverse=True)[:SEARCH_WIDTH]]
+        return sorted((entry for entry in best.values() if entry[0] >= .33),
+                      key=lambda item: item[0], reverse=True)
+
+    def action_scores(self) -> dict[str, float]:
+        scores = {}
+        for score, candidate in self._ranked_plans():
+            scores.setdefault(candidate.steps[0].kind, round(score, 4))
+        return scores
+
+    def plans(self, preference: dict[str, float] | None = None) -> list[dict]:
+        ranked = self._ranked_plans()
+        original = ranked[0][1].steps[0] if ranked else None
+        if preference and original and not self.danger:
+            runner_up = next((entry for entry in ranked if entry[1].steps[0].kind != original.kind), None)
+            if runner_up:
+                first, second = sorted((original.kind, runner_up[1].steps[0].kind))
+                adjustment = preference.get(f"{first}|{second}", 0.)
+                if ((adjustment > 0 and runner_up[1].steps[0].kind == first)
+                        or (adjustment < 0 and runner_up[1].steps[0].kind == second)):
+                    if ranked[0][0] - runner_up[0] < abs(adjustment):
+                        ranked.remove(runner_up)
+                        ranked.insert(0, runner_up)
         result = []
         first_kinds = Counter()
-        for score, candidate in sorted(best.values(), key=lambda item: item[0], reverse=True):
+        for _, candidate in ranked:
             first = candidate.steps[0]
-            if score < .33 or first_kinds[first.kind] >= (2 if first.kind == "buy" else 1):
+            if first_kinds[first.kind] >= (2 if first.kind == "buy" else 1):
                 continue
             first_kinds[first.kind] += 1
             result.append({"kind": first.kind, "steps": [step.text for step in candidate.steps],
                            "reason": first.reason, "remaining_gold": candidate.gold})
+            if len(result) == 1 and first != original:
+                result[0]["study_adjusted"] = True
             if len(result) == 3:
                 break
         return result
@@ -433,7 +484,7 @@ def _choice_advice(state: BattlegroundsState, cards: CardsDatabase, catalog: Met
 
 
 def recruit_advice(state: BattlegroundsState, cards: CardsDatabase, report: CombatReport | None = None,
-                   catalog: MetaCatalog = MetaCatalog()) -> dict:
+                   catalog: MetaCatalog = MetaCatalog(), preference: dict[str, float] | None = None) -> dict:
     if state.in_combat or state.result:
         return {}
     if state.log_capped:
@@ -449,7 +500,7 @@ def recruit_advice(state: BattlegroundsState, cards: CardsDatabase, report: Comb
     if not state.local_player or state.gold is None:
         return {"goal": "读取局面", "notice": "等待读取玩家、金币和商店。"}
     search = RecruitSearch(state, cards, report, catalog)
-    plans = search.plans()
+    plans = search.plans(preference)
     if plans:
         notice = ("对手强度参考最近两回合见过的场面。"
                   if search.recent else "按当前能看到的场面和资源评估，对手信息不足。")
@@ -460,7 +511,6 @@ def recruit_advice(state: BattlegroundsState, cards: CardsDatabase, report: Comb
     strategy = search.strategy
     patch = strategy.catalog.patch
     meta_status = ("双打使用通用运营建议。" if state.mode == "duos" else
-                   f"{patch} 单排 · 阵容攻略" + ("及样本统计" if strategy.placements else "，实测阵容数据不足")
-                   if patch else "当前客户端暂无匹配的版本阵容数据。")
+                   f"{patch} 单排 · 终局阵容样本" if strategy.placements else "当前暂无匹配的阵容样本。")
     return {"goal": strategy.stage, "plans": plans, "notice": notice,
             "directions": strategy.directions(), "meta_status": meta_status}

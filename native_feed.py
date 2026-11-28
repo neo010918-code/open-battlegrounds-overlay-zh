@@ -28,6 +28,7 @@ from meta_strategy import MetaCatalog
 from native_zh import battle_line, log_status, translator
 from parser import BattlegroundsParser, BattlegroundsState, MinionStats, PowerLogTailer
 from recruit_advisor import recruit_advice
+from replay_learning import LearningSnapshot
 
 
 class NativeStatePublisher:
@@ -40,6 +41,7 @@ class NativeStatePublisher:
         self.client_build = client_build
         self._meta_day = None
         self._meta = MetaCatalog()
+        self.learning = None
         self.cards = CardsDatabase(self.data_dir, "enUS" if locale == "zhCN" else locale)
         self.state = BattlegroundsState(stream_status="Starting native overlay feed…")
         self.card_status = "Loading local card reference…"
@@ -141,19 +143,36 @@ class NativeStatePublisher:
         day = datetime.now(timezone.utc).date()
         if self.locale == "zhCN" and self._meta_day != day:
             self._meta_day = day
-            self._meta = MetaCatalog.load(self.client_build, self.data_dir / "meta-stats.json", day)
+            context = self.learning.context if self.learning else None
+            self._meta = MetaCatalog.load(self.client_build, self.data_dir / "meta-stats.json", day,
+                                          context.region if context else "unknown", context.bracket if context else "all")
         captured = state.in_combat and state.combat_round == state.round
         own = state.combat_board if captured else state.board_stats
         _, enemy, opponent = self._opponent()
         phase = "combat" if state.in_combat else "recruit" if state.active else "waiting"
+        status = log_status(self.card_status if "Loading" in self.card_status else state.stream_status, self.locale)
+        issue = (log_status(state.stream_status, self.locale)
+                 if state.log_capped or state.stream_status.startswith(("Log access denied", "Log read error", "Parser error"))
+                 else "")
+        advisor = {}
+        if self.locale == "zhCN":
+            model = self.learning.active_model(state) if self.learning else None
+            hero_advice = self.learning.hero_advice(state, self.cards) if self.learning else None
+            advisor = hero_advice or recruit_advice(
+                state, self.cards, self.report, self._meta, model.preference(state) if model else None,
+            )
+            if model and advisor.get("plans") and advisor["plans"][0].get("study_adjusted"):
+                advisor["evidence"] = "公开批量对局校准"
         return {"schema": 1, "demo": self.demo, "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "phase": phase, "round": state.round, "tier": state.tavern_tier if state.local_player else None,
                 "gold": state.gold, "health": state.health, "armor": state.armor,
-                "status": log_status(self.card_status if "Loading" in self.card_status else state.stream_status, self.locale),
+                "status": status, "tracking_issue": issue,
                 "board": [self._minion(minion) for minion in own],
                 "opponent": opponent, "odds": self._odds_payload(own, enemy, opponent["age"]),
                 "recruit_plan": recruit_plan(state, self.cards, self.tr, shop_first=self.locale == "zhCN") if phase == "recruit" else [],
-                "advisor": recruit_advice(state, self.cards, self.report, self._meta) if self.locale == "zhCN" else {},
+                "advisor": advisor,
+                "learning": [{key: value for key, value in report.items() if key != "sources"}
+                             for report in self.learning.reports] if self.learning else [],
                 "positioning": self._position_payload(),
                 "turn_plan": turn_plan(state, self.cards) if phase == "recruit" else [],
                 "combat_factors": combat_reasons(own, enemy, self.report, self.cards, self.tr) if phase == "combat" else [],
@@ -204,6 +223,13 @@ class NativeStatePublisher:
             self.cards, self.card_status = cards, message
             self._schedule_locked()
             self._write_locked()
+
+    def publish_learning(self, snapshot: LearningSnapshot) -> None:
+        with self._lock:
+            if not self._closed:
+                self.learning = snapshot
+                self._meta_day = None
+                self._write_locked()
 
     def _receive_report(self, report: CombatReport) -> None:
         with self._lock:
@@ -260,6 +286,26 @@ def run_native_feed(args, data_dir: Path) -> None:
             history = HistoryStore()
         publisher.on_prediction = lambda state, report: history.record_prediction(state, report)
         storage_failed = False
+        def refresh_references():
+            def modified(name):
+                try:
+                    stat = (data_dir / name).stat()
+                    return stat.st_mtime_ns, stat.st_size
+                except OSError:
+                    return None
+
+            names = ("learning-context.json", "meta-stats.json", "hero-stats.json", "replay-learning.sqlite3",
+                     "replay-learning.sqlite3-wal")
+            previous = None
+            while not stopped.is_set():
+                current = tuple(modified(name) for name in names)
+                if current != previous:
+                    try:
+                        publisher.publish_learning(LearningSnapshot.load(data_dir))
+                        previous = current
+                    except (OSError, ValueError, sqlite3.Error):
+                        logging.exception("Could not refresh the public references")
+                stopped.wait(10)
 
         def publish(state: BattlegroundsState) -> None:
             nonlocal storage_failed
@@ -301,13 +347,15 @@ def run_native_feed(args, data_dir: Path) -> None:
                 cards.add([replace(card, name=publisher.tr(card.name)) for card in TRAINING_CARDS])
             publisher.publish_cards(cards, "Local card reference loaded")
 
+        if args.locale == "zhCN" and not args.demo and args.log is None:
+            threading.Thread(target=refresh_references, name="native-public-references", daemon=True).start()
         threading.Thread(target=load_cards, name="native-card-reference", daemon=True).start()
         tailer = None
         if args.demo:
             from demo import run_demo
             threading.Thread(target=run_demo, args=(parser, stopped), name="native-demo", daemon=True).start()
         else:
-            tailer = PowerLogTailer(args.log or paths.logs_dir, parser.consume,
+            tailer = PowerLogTailer(args.log or paths.logs_dir, parser.consume, interval=.08,
                                    on_status=parser.set_stream_status, on_stream=parser.begin_stream,
                                    on_idle=parser.flush)
             tailer.start()

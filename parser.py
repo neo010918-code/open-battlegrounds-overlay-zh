@@ -35,6 +35,11 @@ def number(value: str | None) -> int | None:
         return None
 
 
+def script_numbers(tags: dict[str, str]) -> tuple[tuple[str, int], ...]:
+    return tuple((key, value) for key in ("TAG_SCRIPT_DATA_NUM_1", "TAG_SCRIPT_DATA_NUM_2")
+                 if (value := number(tags.get(key))) is not None)
+
+
 @dataclass(frozen=True)
 class MinionStats:
     entity_id: str
@@ -55,6 +60,7 @@ class ObservedCard:
     name: str
     cost: int | None = None
     playable: bool = False
+    script_data: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -313,6 +319,8 @@ class BattlegroundsParser:
         self._match_number = 0
         self._mode = ""
         self._build_number = ""
+        self._game_player_names: dict[str, str] = {}
+        self._waiting_for_task_list = False
 
     def begin_stream(self, path: Path) -> None:
         """Stable replay identity prevents importing the same match twice."""
@@ -321,6 +329,8 @@ class BattlegroundsParser:
         self._source = ""
         self._mode = ""
         self._build_number = ""
+        self._game_player_names.clear()
+        self._waiting_for_task_list = False
         self.reset()
 
     def _emit(self, force: bool = False) -> None:
@@ -376,6 +386,18 @@ class BattlegroundsParser:
             elif prop.lower() == "player" and not entity.controller:
                 entity.controller = value
         return entity
+
+    def _bind_player_name(self, entity: Entity) -> None:
+        name = self._player_names.get(entity.controller)
+        if not name:
+            return
+        entity.name = name
+        # Character-name TAG_CHANGE references and numbered player headers
+        # address the same player. Merge early changes recorded by name.
+        alias = self.state.entities.get(name)
+        if alias and alias is not entity and not alias.controller and not alias.card_id:
+            entity.tags = {**alias.tags, **entity.tags}
+            del self.state.entities[name]
 
     def _finish_choice_packet(self) -> None:
         if self._choice_packet is None:
@@ -444,13 +466,16 @@ class BattlegroundsParser:
         # Prefer the animation-synchronized stream when its first full snapshot
         # appears. Keep supporting older recordings containing GameState only.
         source = re.search(r"\b(GameState|PowerTaskList)\.DebugPrintPower\(\)", line)
+        starts_game = payload == "CREATE_GAME"
         switching = False
-        if source and source.group(1) == "GameState" and "CREATE_GAME" in payload:
+        if source and source.group(1) == "GameState" and starts_game:
             self._mode, self._build_number = "", ""
+            self._game_player_names.clear()
+            self._waiting_for_task_list = self._source == "PowerTaskList"
         if source:
             incoming = source.group(1)
             switching = (self._source == "GameState" and incoming == "PowerTaskList"
-                         and "CREATE_GAME" in payload)
+                         and starts_game)
             if not self._source or switching:
                 self._source = incoming
             if incoming != self._source:
@@ -459,8 +484,9 @@ class BattlegroundsParser:
             self.state.log_capped = True
             self.set_stream_status("Logging stopped at size limit — restart Hearthstone.")
             return
-        if "CREATE_GAME" in payload:
-            player_names = self._player_names if switching else {}
+        if starts_game:
+            player_names = self._game_player_names if self._source == "PowerTaskList" else {}
+            self._game_player_names = {}
             local = self.state.local_player if switching else ""
             if not switching or not self._match_number:
                 self._match_number += 1
@@ -475,24 +501,35 @@ class BattlegroundsParser:
                 self.state.local_player = local
             identity = f"{self._session_key}|{self._match_number}|{line.strip()}"
             self.state.game_id = hashlib.sha256(identity.encode()).hexdigest()[:24]
+            self._waiting_for_task_list = False
         info = PLAYER_INFO.search(payload)
         if info:
             controller, name = info.groups()
-            self._player_names[controller] = name.strip()
-            for entity in self.state.entities.values():
-                if entity.tags.get("CARDTYPE") in {"PLAYER", "2"} and entity.controller == controller:
-                    entity.name = name.strip()
+            name = name.strip()
+            self._game_player_names[controller] = name
+            if self._waiting_for_task_list:
+                return
+            self._player_names[controller] = name
+            matched = next((entity for entity in self.state.entities.values()
+                            if entity.tags.get("CARDTYPE") in {"PLAYER", "2"}
+                            and entity.controller == controller), None)
+            if matched:
+                self._bind_player_name(matched)
             self._emit()
             return
         changed = False
         if match := GAME_MODE.fullmatch(payload):
             self._mode = "duos" if match[1].startswith("GT_BATTLEGROUNDS_DUO") else "solo"
+            if self._waiting_for_task_list:
+                return
             self.state.mode = self._mode
             self.state.active = True
             self.state.status = "Battlegrounds detected"
             changed = True
         if match := GAME_BUILD.fullmatch(payload):
             self._build_number = match[1]
+            if self._waiting_for_task_list:
+                return
             self.state.build_number = self._build_number
             changed = True
         player = PLAYER.search(payload)
@@ -504,6 +541,7 @@ class BattlegroundsParser:
             entity = self._entity(player.group(1))
             entity.controller = player.group(2)
             entity.tags["CARDTYPE"] = "PLAYER"
+            self._bind_player_name(entity)
             self._current = entity
             changed = True
         elif CREATE.search(payload) or TRANSFORM.search(payload):
@@ -523,9 +561,12 @@ class BattlegroundsParser:
             else:
                 self._current = None
         if "BLOCK_START" in payload and "BlockType=ATTACK" in payload:
-            self._combat()
-            self._capture_combat()
-            changed = True
+            # Recruit abilities such as Fruit Vendor's Activate also use ATTACK blocks.
+            recruiting = self.state.mode and self.state.turn % 2 == 1 and not self.state.in_combat
+            if not recruiting:
+                self._combat()
+                self._capture_combat()
+                changed = True
         if changed:
             self._emit()
 
@@ -618,8 +659,7 @@ class BattlegroundsParser:
                                                   "CLEAVE", "EXTRA_DEATHRATTLES", "REBORN")
                                  if (number(tags.get(key)) or 0) > 0)
                            + (("NONSTANDARD_WINDFURY",) if (number(tags.get("WINDFURY")) or 0) > 1 else ()),
-                           tuple((key, value) for key in ("TAG_SCRIPT_DATA_NUM_1", "TAG_SCRIPT_DATA_NUM_2")
-                                 if (value := number(tags.get(key))) is not None))
+                           script_numbers(tags))
 
     def _blood_gem_sizes(self) -> dict[str, tuple[int, int]]:
         """Read current player Blood-Gem parameters when the client logs them."""
@@ -690,7 +730,8 @@ class BattlegroundsParser:
 
     @staticmethod
     def _observed_card(entity: Entity, playable: bool = False) -> ObservedCard:
-        return ObservedCard(entity.entity_id, entity.card_id, entity.name, number(entity.tags.get("COST")), playable)
+        return ObservedCard(entity.entity_id, entity.card_id, entity.name, number(entity.tags.get("COST")),
+                            playable, script_numbers(entity.tags))
 
     @staticmethod
     def _enabled(entity: Entity) -> bool:
@@ -719,9 +760,13 @@ class BattlegroundsParser:
         self.state.player_name = self._player_names.get(local, "")
         heroes = [e for e in self.state.entities.values() if e.controller == local and e.zone == "PLAY"
                   and e.tags.get("CARDTYPE") in {"HERO", "3"}]
-        hero = next((e for e in heroes if player and e.entity_id == player.tags.get("HERO_ENTITY")),
-                    heroes[0] if heroes else None)
         player_tags = player.tags if player else {}
+        hero = next((e for e in heroes if e.entity_id == player_tags.get("HERO_ENTITY")),
+                    heroes[0] if heroes else None)
+        if self.state.result and (finished_hero := self.state.entities.get(player_tags.get("HERO_ENTITY", ""))):
+            # The eliminated player's actual hero can already have left PLAY.
+            if finished_hero.controller == local and finished_hero.tags.get("CARDTYPE") in {"HERO", "3"}:
+                hero = finished_hero
         hero_tags = hero.tags if hero else {}
         if (number(player_tags.get("BACON_DUO_TEAMMATE_PLAYER_ID")) or 0) > 0:
             self.state.mode = "duos"
@@ -825,10 +870,12 @@ class BattlegroundsParser:
                 )
         buy_buttons = [e for e in buttons if e.card_id == "TB_BaconShop_DragBuy" and self._enabled(e)]
         known_buys = {v for entity in buy_buttons if (v := number(entity.tags.get("COST"))) is not None and v > 0}
+        # A tavern spell can cost health while all minions retain their normal gold price.
+        minion_price_sources = [entity for entity in shop if entity.is_minion] + buttons + ([player] if player else [])
         unusual_prices = any(
             any(number(entity.tags.get(tag)) for tag in ("BACON_COSTS_HEALTH_TO_BUY",
                                                         "BACON_OVERRIDE_BG_COST", "BACON_REDUCE_BUY_COST"))
-            for entity in shop + buttons + ([player] if player else [])
+            for entity in minion_price_sources
         ) or any(entity.card_id in BUY_PRICE_EFFECTS for entity in buttons)
         if buy_buttons and not unusual_prices:
             if len(known_buys) == 1:
